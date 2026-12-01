@@ -17,7 +17,8 @@ struct llama_kv_cell_ext {
     llama_pos x = 0;
     llama_pos y = 0;
 
-    // when tok = LLAMA_TOKEN_NULL when the cell is produced by embedding input (i.e. multimodal)
+    // tok = LLAMA_TOKEN_NULL when the cell is produced by embedding input (i.e. multimodal), except in a model with
+    // PLE n-gram embeddings, where such a cell holds the image token (ple_image_token_id, else ple_eos_token_id)
     // use case: n-gram embeddings hash
     llama_token tok = LLAMA_TOKEN_NULL;
 
