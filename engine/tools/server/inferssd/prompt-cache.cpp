@@ -306,9 +306,17 @@ static bool server_prompt_read_header(FILE * f, const std::string & fingerprint,
 
 // The index is a lookup hint. A replacement may have different tokens or
 // checkpoints, so its state cannot be restored using the previous match.
+// The tokens are compared one by one: get_tokens() asserts on tokens of a server with a multimodal projector.
 static bool server_prompt_same_layout(const server_prompt & indexed, const server_prompt & opened) {
-    return indexed.tokens.get_tokens() == opened.tokens.get_tokens() &&
-           indexed.file_data_offset == opened.file_data_offset &&
+    if (indexed.tokens.size() != opened.tokens.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < indexed.tokens.size(); ++i) {
+        if (indexed.tokens[i] != opened.tokens[i]) {
+            return false;
+        }
+    }
+    return indexed.file_data_offset == opened.file_data_offset &&
            indexed.file_data_size == opened.file_data_size &&
            std::equal(indexed.checkpoints.begin(), indexed.checkpoints.end(),
                       opened.checkpoints.begin(), opened.checkpoints.end(),
@@ -629,10 +637,17 @@ void server_prompt_cache::save(
         return;
     }
 
-    const llama_tokens & tokens = prompt.tokens.get_tokens();
-    if (std::find(tokens.begin(), tokens.end(), LLAMA_TOKEN_NULL) != tokens.end()) {
-        SRV_WRN("%s", " - prompts with media are not cached on disk\n");
-        return;
+    // the tokens one by one, not get_tokens(), which asserts on the tokens of a server with a multimodal projector
+    // even when they hold no media
+    llama_tokens tokens;
+    tokens.reserve(prompt.tokens.size());
+    for (size_t i = 0; i < prompt.tokens.size(); ++i) {
+        const llama_token t = prompt.tokens[i];
+        if (t == LLAMA_TOKEN_NULL) {
+            SRV_WRN("%s", " - prompts with media are not cached on disk\n");
+            return;
+        }
+        tokens.push_back(t);
     }
 
     uint64_t hash = 1469598103934665603ull; // FNV-1a over the tokens names the file
@@ -883,6 +898,9 @@ server_prompt_cache::take_result server_prompt_cache::take(
     // the slot takes over the cached prompt, cut back to the checkpoint it starts from; its checkpoints move to memory
     server_prompt loaded;
     loaded.tokens = entry.tokens.clone();
+    // A prompt read from disk comes back as text (has_mtmd false): the slot of a server with a multimodal projector
+    // keeps has_mtmd, or the next image appended to its tokens asserts.
+    loaded.tokens.has_mtmd = loaded.tokens.has_mtmd || prompt.tokens.has_mtmd;
     loaded.adapter_key = entry.adapter_key;
     for (const auto & cp : entry.checkpoints) {
         if (checkpoint_best != nullptr && cp.n_tokens > n_tokens_best) {
