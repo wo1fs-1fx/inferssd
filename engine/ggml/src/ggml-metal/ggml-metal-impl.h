@@ -1172,6 +1172,12 @@ typedef struct {
 } ggml_metal_kargs_argmax;
 
 typedef struct {
+     int64_t ne0;
+    uint64_t nb1;
+     int32_t nth;
+} ggml_metal_kargs_row_mask;
+
+typedef struct {
      int32_t n_tokens;
      int32_t n_iter;
        float eps;

@@ -1511,6 +1511,26 @@ kernel void kernel_swiglu_oai_f32(
     }
 }
 
+kernel void kernel_swiglu_clamp_f32(
+        constant ggml_metal_kargs_glu & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        uint tgpig[[threadgroup_position_in_grid]],
+        uint tpitg[[thread_position_in_threadgroup]],
+        uint   ntg[[threads_per_threadgroup]]) {
+    device const float * src0_row = (device const float *) ((device const char *) src0 + tgpig*args.nb01) + args.i00;
+    device const float * src1_row = (device const float *) ((device const char *) src1 + tgpig*args.nb11) + args.i10;
+    device       float * dst_row  = (device       float *) ((device       char *) dst  + tgpig*args.nb1);
+
+    for (int i0 = tpitg; i0 < args.ne0; i0 += ntg) {
+        const float gate = min(src0_row[i0], args.limit);
+        const float up   = clamp(src1_row[i0], -args.limit, args.limit);
+
+        dst_row[i0] = gate / (1.0f + exp(-gate)) * up;
+    }
+}
+
 kernel void kernel_geglu_erf_f32(
         constant ggml_metal_kargs_glu & args,
         device const char * src0,
@@ -2984,6 +3004,31 @@ kernel void kernel_dsv4_hc_post_f32(
         *((device float *) (dst + i0*args.nbd0 + idst*args.nbd1 + it*args.nbd2)) = sum;
     }
 }
+
+// GGML_OP_ROW_MASK: row i1 of the mask is 0 in its first n_visible[i1] columns and -inf in the rest
+template<typename T>
+kernel void kernel_row_mask(
+        constant ggml_metal_kargs_row_mask & args,
+        device const int32_t * n_visible,
+        device       char    * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tpitg[[thread_index_in_threadgroup]]) {
+    const int64_t i1 = tgpig.y;
+    const int64_t i0 = (int64_t) tgpig.x*args.nth + tpitg;
+
+    if (i0 >= args.ne0) {
+        return;
+    }
+
+    device T * dst_row = (device T *) (dst + i1*args.nb1);
+
+    dst_row[i0] = i0 < n_visible[i1] ? T(0.0f) : T(-INFINITY);
+}
+
+typedef decltype(kernel_row_mask<float>) kernel_row_mask_t;
+
+template [[host_name("kernel_row_mask_f32")]] kernel kernel_row_mask_t kernel_row_mask<float>;
+template [[host_name("kernel_row_mask_f16")]] kernel kernel_row_mask_t kernel_row_mask<half>;
 
 kernel void kernel_argmax_f32(
         constant ggml_metal_kargs_argmax & args,

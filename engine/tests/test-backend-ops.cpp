@@ -8087,6 +8087,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
                 test_cases.emplace_back(new test_glu_split((ggml_glu_op) op, type, { 128, 2, 2, 2 }, v));
                 test_cases.emplace_back(new test_glu_split((ggml_glu_op) op, type, { 5, 7, 11, 13 }, v));
+                // one element wide, with the 1,024 values of the {128, 2, 2, 2} cases so the error estimate is as stable
+                test_cases.emplace_back(new test_glu_split((ggml_glu_op) op, type, { 1, 256, 2, 2 }, v));
             }
         }
     }
@@ -8097,6 +8099,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 test_cases.emplace_back(new test_swiglu_oai(GGML_TYPE_F32, { 128, 2, 2, 2 }, v, alpha, limit));
             }
         }
+        test_cases.emplace_back(new test_swiglu_oai(GGML_TYPE_F32, { 1, 256, 2, 2 }, v, 1.702f, 7.0f));
     }
 
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
@@ -8104,6 +8107,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             for (float limit : {2.0f, 10.0f}) {
                 test_cases.emplace_back(new test_swiglu_clamp(type, { 128, 2, 2, 2 }, v, limit));
             }
+            // DeepSeek-V4.1's shared expert (2304 wide, one row while decoding), and one element wide
+            test_cases.emplace_back(new test_swiglu_clamp(type, { 2304, 1, 1, 1 }, v, 10.0f));
+            test_cases.emplace_back(new test_swiglu_clamp(type, { 1, 256, 2, 2 }, v, 7.0f));
         }
     }
 
@@ -9062,6 +9068,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         test_cases.emplace_back(new test_row_mask(type, 7,   12, 1));
         test_cases.emplace_back(new test_row_mask(type, 257, 12, 3));
+        // a compressed cache's width at long contexts: rows of many 256-thread threadgroups, the last one part-full
+        test_cases.emplace_back(new test_row_mask(type, 16389, 5, 1));
+        test_cases.emplace_back(new test_row_mask(type, 4100,  4, 2));
     }
 
 #if 0

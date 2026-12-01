@@ -461,6 +461,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_argmax(ctx, idx);
             } break;
+        case GGML_OP_ROW_MASK:
+            {
+                n_fuse = ggml_metal_op_row_mask(ctx, idx);
+            } break;
         case GGML_OP_DSV4_HC_COMB:
             {
                 n_fuse = ggml_metal_op_dsv4_hc_comb(ctx, idx);
@@ -881,7 +885,7 @@ int ggml_metal_op_glu(ggml_metal_op_t ctx, int idx) {
 
     const int64_t nrows = ggml_nrows(op->src[0]);
 
-    const int32_t nth = std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline), ne00/2);
+    const int32_t nth = std::max(1, std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline), ne00/2));
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
@@ -4357,6 +4361,37 @@ int ggml_metal_op_argmax(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
     ggml_metal_encoder_dispatch_threadgroups(enc, nrows, 1, 1, nth, 1, 1);
+
+    return 1;
+}
+
+int ggml_metal_op_row_mask(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    GGML_ASSERT(ggml_nrows(op) == ggml_nelements(op->src[0]));
+
+    auto pipeline = ggml_metal_library_get_pipeline_row_mask(lib, op);
+
+    const int32_t nth = std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline), 256);
+
+    ggml_metal_kargs_row_mask args = {
+        /*.ne0 =*/ op->ne[0],
+        /*.nb1 =*/ op->nb[1],
+        /*.nth =*/ nth,
+    };
+
+    const int ntg0  = (int) ((op->ne[0] + nth - 1)/nth);
+    const int nrows = (int) ggml_nrows(op);
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         2);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, ntg0, nrows, 1, nth, 1, 1);
 
     return 1;
 }
