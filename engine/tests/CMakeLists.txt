@@ -1004,6 +1004,9 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     endif()
     llama_test(test-llama-archs NAME test-llama-archs-nextn ARGS --nextn -s 42)
     inferssd_ci_test(test-llama-archs test-llama-archs-nextn)
+    # an MTP head drafting after an image, from the position the server gives: qwen4exp on the CPU alone
+    llama_test(test-llama-archs NAME test-mtp-media-draft ARGS --mtp-media -s 42)
+    inferssd_ci_test(test-llama-archs test-mtp-media-draft)
 endif()
 
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp)

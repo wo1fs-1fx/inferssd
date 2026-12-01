@@ -1,5 +1,6 @@
 #include "common.h"
 #include "log.h"
+#include "speculative.h"
 #include "ggml-backend.h"
 #include "ggml.h"
 #include "gguf.h"
@@ -10,6 +11,7 @@
 
 // TODO: replace with #include "llama-ext.h" in the future
 #include "../src/llama-arch.h"
+#include "../src/llama-ext.h"
 #include "../src/llama-model.h"
 #include "../src/llama-model-loader.h"
 #include "../src/ssd/dense-homes.h"
@@ -79,7 +81,7 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
 }
 
 static void usage(char ** argv) {
-    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--kv-grow] [--nextn] [--engram-layouts] [--dense-ssd]\n", argv[0]);
+    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--kv-grow] [--nextn] [--mtp-media] [--engram-layouts] [--dense-ssd]\n", argv[0]);
 }
 
 static std::vector<llama_token> get_tokens(const uint32_t n_tokens, const uint32_t n_vocab, const size_t seed){
@@ -1052,6 +1054,138 @@ static int test_nextn(const llm_arch target_arch, const size_t seed, const ggml_
     return all_ok ? 0 : 1;
 }
 
+// The MTP head (draft_mtp, run in the target's context) drafting after an image (--mtp-media). An image arrives as
+// embeddings at M-RoPE positions that move on by its n_pos (max(nx, ny)), not by its token count, so after an image the
+// prompt's text tokens no longer give the target's position. The head steps from the hidden state of the target's last
+// position, the one before the position the caller gives for the sampled token (the server's pos_next()). A qwen4exp
+// model with its NextN block, on the CPU: text and a draft from its end, which the default position (the text's
+// length) gives too; then a 4 x 2 image and more text, and a draft from the position after them, which drafts, and
+// from the text tokens' count, which the drafter took before and which finds no hidden state and drafts nothing. Every
+// draft leaves the target's cache as it was.
+static int test_mtp_media(const size_t seed, const ggml_log_level log_level) {
+    struct user_data_t {
+        ggml_log_callback callback;
+        void * user_data;
+        ggml_log_level min_level;
+    };
+    user_data_t ud;
+    llama_log_get(&ud.callback, &ud.user_data);
+    ud.min_level = log_level;
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        const user_data_t * ud = (const user_data_t *) user_data;
+        ud->callback(level >= ud->min_level ? level : GGML_LOG_LEVEL_DEBUG, text, ud->user_data);
+    }, &ud);
+    struct restore_log {
+        user_data_t & ud;
+        ~restore_log() { llama_log_set(ud.callback, ud.user_data); }
+    } restore{ud};
+
+    const auto require = [](bool ok, const char * what) {
+        if (!ok) {
+            throw std::runtime_error(what);
+        }
+    };
+
+    const llm_arch arch = LLM_ARCH_QWEN4EXP;
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe_mandatory(arch), 128, 1);
+    llama_model_params model_params = llama_model_default_params();
+    model_params.progress_callback = silent_model_load_progress;
+    ggml_backend_dev_t no_devices[] = { nullptr };
+    model_params.devices = no_devices;
+    model_params.mtp = true;
+    size_t tmp = seed;
+    const llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tmp, model_params));
+    require(model && llama_model_has_mtp(model.get()), "the model must load with its MTP head");
+    const llama_context_ptr lctx(llama_init_from_model(model.get(), get_ctx_params(false)));
+    require(bool(lctx), "failed to create llama context");
+    llama_context * ctx = lctx.get();
+    llama_memory_t mem = llama_get_memory(ctx);
+
+    common_params_speculative sparams;
+    sparams.type        = COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+    sparams.draft.n_max = 3;
+    sparams.draft.n_min = 0;
+    sparams.draft.p_min = 0.0f; // every step's token, however unsure: the test is about where the steps start
+    const std::unique_ptr<common_speculative, decltype(&common_speculative_free)> spec(
+            common_speculative_init(sparams, ctx), common_speculative_free);
+    require(bool(spec), "failed to start the MTP drafter");
+
+    const std::vector<llama_token> tokens = get_tokens(32, llama_vocab_n_tokens(llama_model_get_vocab(model.get())), seed);
+    llama_batch batch = llama_batch_init(32, 0, 1);
+    struct batch_free {
+        llama_batch & batch;
+        ~batch_free() { llama_batch_free(batch); }
+    } free_batch{batch};
+
+    // text tokens [i0, i1) at positions from p0, the last one's output kept, handed to the drafter as the server does
+    const auto decode_text = [&](size_t i0, size_t i1, llama_pos p0) {
+        common_batch_clear(batch);
+        for (size_t i = i0; i < i1; ++i) {
+            common_batch_add(batch, tokens[i], p0 + (llama_pos) (i - i0), { 0 }, i + 1 == i1);
+        }
+        require(llama_decode(ctx, batch) == 0, "failed to decode text");
+        require(common_speculative_process(spec.get(), batch, 0), "the drafter failed to take the batch");
+    };
+    // a draft of id_last at pos0, which leaves the target's cache as it was
+    const auto draft = [&](const llama_tokens & prompt, llama_token id_last, llama_pos pos0) {
+        const llama_pos pos_max = llama_memory_seq_pos_max(mem, 0);
+        const llama_tokens out = common_speculative_draft(spec.get(), sparams, prompt, id_last, pos0);
+        require(llama_memory_seq_pos_max(mem, 0) == pos_max, "a draft must leave the target's cache as it was");
+        return out;
+    };
+
+    // text alone: its positions are its tokens', so the default position (the prompt's size) is the one after it
+    decode_text(0, 10, 0);
+    llama_tokens prompt(tokens.begin(), tokens.begin() + 10);
+    const llama_tokens text_draft = draft(prompt, tokens[10], 10);
+    const llama_tokens text_default = draft(prompt, tokens[10], -1);
+    const bool text_ok = text_draft.size() == 3 && text_default == text_draft;
+
+    // an image of 4 x 2 embeddings at position 10, placed as mtmd places them (mtmd_image_tokens_get_decoder_pos):
+    // temporal position 10 for all, then their row and column; its n_pos is 4, its token count 8. The server decodes it
+    // outside its batch (mtmd_helper_eval_chunk_single), so the drafter does not see it.
+    const int32_t nx = 4, ny = 2, n_img = nx*ny, n_embd = llama_model_n_embd_inp(model.get());
+    const llama_pos p_img = 10, n_pos_img = std::max(nx, ny);
+    std::vector<float> embd((size_t) n_img*n_embd);
+    {
+        std::mt19937 gen(seed);
+        std::normal_distribution<float> dis(0.0f, 1.0e-2f);
+        for (float & v : embd) {
+            v = dis(gen);
+        }
+    }
+    std::vector<llama_pos> img_pos((size_t) n_img*4);
+    for (int32_t i = 0; i < n_img; ++i) {
+        img_pos[i          ] = p_img;
+        img_pos[i +   n_img] = p_img + i / nx;
+        img_pos[i + 2*n_img] = p_img + i % nx;
+        img_pos[i + 3*n_img] = 0;
+    }
+    std::vector<int32_t> img_n_seq_id(n_img, 1);
+    llama_seq_id seq0 = 0;
+    std::vector<llama_seq_id *> img_seq_id(n_img + 1, &seq0);
+    img_seq_id[n_img] = nullptr;
+    std::vector<int8_t> img_logits(n_img, 0);
+    const llama_batch image = { n_img, nullptr, embd.data(), img_pos.data(), img_n_seq_id.data(), img_seq_id.data(),
+                                img_logits.data() };
+    require(llama_decode(ctx, image) == 0, "failed to decode the image");
+
+    // text after the image, from position 10 + n_pos: the prompt holds 15 text tokens, the next position is 19
+    decode_text(10, 15, p_img + n_pos_img);
+    prompt.insert(prompt.end(), tokens.begin() + 10, tokens.begin() + 15);
+    const llama_pos pos_next = p_img + n_pos_img + 5;
+    const llama_tokens image_draft = draft(prompt, tokens[15], pos_next);
+    const llama_tokens text_count_draft = draft(prompt, tokens[15], (llama_pos) prompt.size());
+    const llama_tokens default_draft = draft(prompt, tokens[15], -1);
+    const bool image_ok = image_draft.size() == 3 && text_count_draft.empty() && default_draft.empty();
+
+    printf("MTP draft after text: %zu tokens, the same from the default position: %s\n", text_draft.size(),
+           text_ok ? "OK" : "FAIL");
+    printf("MTP draft after an image: %zu tokens from position %d, %zu from the text tokens' count %zu: %s\n",
+           image_draft.size(), (int) pos_next, text_count_draft.size(), prompt.size(), image_ok ? "OK" : "FAIL");
+    return text_ok && image_ok ? 0 : 1;
+}
+
 // decodes tokens [p0, p1) of sequence 0 in batches of n_batch, the last token's logits returned
 static std::vector<float> decode_range(llama_context * lctx, const std::vector<llama_token> & tokens, uint32_t p0, uint32_t p1) {
     const uint32_t n_batch = llama_n_batch(lctx);
@@ -1977,6 +2111,7 @@ int main(int argc, char ** argv) {
     std::string out;
     bool kv_grow = false;
     bool nextn = false;
+    bool mtp_media = false;
     bool engram_layouts = false;
     bool dense_ssd = false;
 
@@ -1987,6 +2122,10 @@ int main(int argc, char ** argv) {
         }
         if (strcmp(argv[i], "--nextn") == 0) {
             nextn = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--mtp-media") == 0) {
+            mtp_media = true;
             continue;
         }
         if (strcmp(argv[i], "--engram-layouts") == 0) {
@@ -2042,6 +2181,9 @@ int main(int argc, char ** argv) {
         }
         if (nextn) {
             return test_nextn(arch, seed, log_level);
+        }
+        if (mtp_media) {
+            return test_mtp_media(seed, log_level);
         }
         if (engram_layouts) {
             return test_engram_layouts(seed, log_level);

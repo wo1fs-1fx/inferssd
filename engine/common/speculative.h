@@ -30,11 +30,16 @@ bool common_speculative_process(
         llama_seq_id target_seq_id);
 
 // sample up to n_draft tokens and add them to the batch using the draft model
+// pos0 is the target's position of id_last, the position after the prompt's last. A prompt with media has positions
+// its text tokens do not count (an image's n_pos), so the caller gives it (the server: its prompt's pos_next());
+// -1 takes the prompt's size, which is right for a prompt of text alone. A draft head run in the target's context
+// (MTP) steps from it.
 llama_tokens common_speculative_draft(
                      common_speculative * spec,
         const common_params_speculative & params,
                      const llama_tokens & prompt,
-                            llama_token   id_last);
+                            llama_token   id_last,
+                              llama_pos   pos0 = -1);
 
 // informs the speculative decoder that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, uint16_t n_accepted);
