@@ -1566,19 +1566,26 @@ private:
 
     // The prompt takes the slot's cached token ids where its text continues them (server_tokens_reuse_text): a
     // follow-up whose history renders the previous reply back into other tokens then extends the slot's prompt
-    // instead of parting from it inside the reply and prefilling the reply again.
+    // instead of parting from it inside the reply and prefilling the reply again. A prompt of text alone only: with a
+    // multimodal projector loaded the slot's tokens have has_mtmd whatever they hold, and their text is reused while
+    // they hold no media.
     void reuse_cached_text(const server_slot & slot, server_task & task) {
         if (task.type != SERVER_TASK_TYPE_COMPLETION || !task.params.cache_prompt || task.tokens.has_mtmd ||
-                slot.prompt.tokens.has_mtmd || slot.prompt.tokens.empty()) {
+                slot.prompt.tokens.empty()) {
             return;
         }
         const size_t n_before = slot.prompt.tokens.get_common_prefix(task.tokens);
         if (n_before == slot.prompt.tokens.size()) {
             return;
         }
+        // the slot's tokens one by one (get_tokens() asserts on has_mtmd); a media cell has no text to take
+        const llama_tokens cached = slot.prompt.tokens.get_text_tokens();
+        if (cached.size() != slot.prompt.tokens.size()) {
+            return;
+        }
         llama_tokens tokens = task.tokens.get_tokens();
         // text for normal and byte tokens only: the chat prompt keeps a control token's spelling in content literal
-        const size_t n_after = server_tokens_reuse_text(slot.prompt.tokens.get_tokens(), tokens, [&](llama_token t) {
+        const size_t n_after = server_tokens_reuse_text(cached, tokens, [&](llama_token t) {
             const auto attr = llama_vocab_get_attr(vocab, t);
             const bool text = (attr & (LLAMA_TOKEN_ATTR_NORMAL | LLAMA_TOKEN_ATTR_BYTE)) &&
                 !(attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED | LLAMA_TOKEN_ATTR_UNKNOWN |
@@ -4204,7 +4211,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         server_prompt_points points;
         int64_t n_conversation_prefix = 0;
 
-        if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
+        // A request without media is tokenized as text even with a multimodal projector loaded: the same tokens as
+        // mtmd gives a prompt without media, and with the prompt's points (the shared prefix kept early, the
+        // checkpoints at its branch points) and text reuse, as on a server without a projector. The slot's tokens
+        // keep has_mtmd for the media of a later request.
+        if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr && !files.empty()) {
             // This is the case used by OAI compatible chat path with MTMD. TODO It can be moved to the path below.
             std::vector<llama_tokenize_input_span> spans;
             if (data.contains("chat_input_spans")) {

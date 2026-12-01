@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <stdexcept>
@@ -506,6 +508,208 @@ static void test_mtmd_disk_cache(const fs::path & model_path, const fs::path & w
     }
 }
 
+// A vision projector the server loads (--mmproj) and these tests never run: a LLaVA MLP one, one block deep and as wide
+// as the model, so that the server has a multimodal context, every slot's tokens have has_mtmd and a chat request can
+// carry an image (mtmd tokenizes it into the projector's 4 patches; only a decode would encode it).
+static void write_mmproj(const fs::path & path) {
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> weights(ggml_init({1u << 20, nullptr, false}), ggml_free);
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> proj(gguf_init_empty(), gguf_free);
+    require(weights && proj, "could not create projector fixture");
+    gguf_set_val_str(proj.get(), "general.architecture", "clip");
+    gguf_set_val_bool(proj.get(), "clip.has_vision_encoder", true);
+    gguf_set_val_str(proj.get(), "clip.projector_type", "mlp");
+    gguf_set_val_u32(proj.get(), "clip.vision.embedding_length", width);
+    gguf_set_val_u32(proj.get(), "clip.vision.feed_forward_length", width);
+    gguf_set_val_u32(proj.get(), "clip.vision.block_count", 1);
+    gguf_set_val_u32(proj.get(), "clip.vision.projection_dim", width);
+    gguf_set_val_u32(proj.get(), "clip.vision.attention.head_count", 1);
+    gguf_set_val_f32(proj.get(), "clip.vision.attention.layer_norm_epsilon", 1e-5f);
+    gguf_set_val_u32(proj.get(), "clip.vision.image_size", 28);
+    gguf_set_val_u32(proj.get(), "clip.vision.patch_size", 14);
+    const float half[3] = { 0.5f, 0.5f, 0.5f };
+    gguf_set_arr_data(proj.get(), "clip.vision.image_mean", GGUF_TYPE_FLOAT32, half, 3);
+    gguf_set_arr_data(proj.get(), "clip.vision.image_std", GGUF_TYPE_FLOAT32, half, 3);
+
+    const auto add = [&](const char * name, std::initializer_list<int64_t> shape) {
+        const std::vector<int64_t> ne(shape);
+        auto * tensor = ggml_new_tensor(weights.get(), GGML_TYPE_F32, (int) ne.size(), ne.data());
+        ggml_set_name(tensor, name);
+        std::fill_n(static_cast<float *>(tensor->data), ggml_nelements(tensor), 0.01f);
+        gguf_add_tensor(proj.get(), tensor);
+    };
+    add("v.patch_embd.weight", { 14, 14, 3, width });
+    add("v.position_embd.weight", { width, 4 });
+    for (const char * name : { "v.blk.0.attn_q.weight", "v.blk.0.attn_k.weight", "v.blk.0.attn_v.weight",
+                               "v.blk.0.attn_out.weight", "v.blk.0.ffn_up.weight", "v.blk.0.ffn_down.weight",
+                               "mm.0.weight", "mm.2.weight" }) {
+        add(name, { width, width });
+    }
+    for (const char * name : { "v.blk.0.ln1.weight", "v.blk.0.ln2.weight", "mm.0.bias", "mm.2.bias" }) {
+        add(name, { width });
+    }
+    require(gguf_write_to_file(proj.get(), path.string().c_str(), false), "could not write projector fixture");
+}
+
+// With a projector loaded, every slot's tokens have has_mtmd while the requests of text alone come as text, as a chat
+// request without media is tokenized (and as /completion's prompts always were). The prompt cache on disk saves the
+// state of such a slot when another request takes the slot, and when the shared prefix is computed, and a server
+// started later restores it into a slot that keeps has_mtmd (both asserted in get_tokens() and push_back() before);
+// a live slot that holds text alone takes a prompt's text as its cached ids as a server without a projector does.
+static void test_projector(common_params params, const fs::path & work) {
+    const fs::path mmproj = work / "mmproj.gguf";
+    write_mmproj(mmproj);
+    params.mmproj.path = mmproj.string();
+    {
+        auto without_cache = params;
+        without_cache.cache_disk.clear();
+        server_context context;
+        require(context.load_model(without_cache) && context.get_meta().has_mtmd,
+                "the server must load the projector fixture");
+    }
+
+    params.cache_disk = (work / "projector-cache").string();
+    save_completed_prefix(params);
+    require_completion(first_token(params), prefix_tokens, base_token,
+            "a server with a projector must restore the shared prefix it saved on disk");
+    {
+        // the shared prefix of a request's points goes to the disk as soon as its batch is decoded
+        const fs::path early = work / "projector-early-cache";
+        require(fs::create_directory(early), "could not create prompt-cache directory");
+        params.cache_disk = early.string();
+        server_run server(params);
+        require_completion(first_token(server.server), 0, base_token, "cold request with a projector failed");
+        require(has_prompt_file(early), "the shared prefix of a slot with has_mtmd was not kept on disk");
+    }
+
+    params.cache_disk.clear();
+    params.cache_ram_mib = 0;
+    const auto split = make_prompt(3 + 'y', prompt_tokens + 1);
+    auto merged = split;
+    merged[prefix_tokens] = merged_token;
+    merged.erase(merged.begin() + prefix_tokens + 1);
+    server_run server(params);
+    require_completion(first_token(server.server, split, {}, -1), 0, base_token, "cold request with a projector failed");
+    require_completion(first_token(server.server, merged, {}, -1), prompt_tokens, base_token,
+            "with a projector loaded, a slot of text alone must take the prompt's text as its cached ids");
+}
+
+static std::string base64_encode(const std::vector<uint8_t> & data) {
+    static const char chars[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    for (size_t i = 0; i < data.size(); i += 3) {
+        const uint32_t n = uint32_t(data[i]) << 16 | (i + 1 < data.size() ? uint32_t(data[i + 1]) << 8 : 0) |
+                           (i + 2 < data.size() ? uint32_t(data[i + 2]) : 0);
+        out += chars[n >> 18 & 63];
+        out += chars[n >> 12 & 63];
+        out += i + 1 < data.size() ? chars[n >> 6 & 63] : '=';
+        out += i + 2 < data.size() ? chars[n & 63] : '=';
+    }
+    return out;
+}
+
+// a 2 x 2 24-bit BMP
+static std::vector<uint8_t> tiny_bmp() {
+    std::vector<uint8_t> bmp = {
+        'B', 'M', 70, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0,   // file header: size 70, pixels at 54
+        40, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 1, 0, 24, 0, // DIB header: 2 x 2, 1 plane, 24 bits
+        0, 0, 0, 0, 16, 0, 0, 0, 0x13, 0x0b, 0, 0, 0x13, 0x0b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    };
+    for (int row = 0; row < 2; ++row) {
+        const uint8_t pixels[8] = { 0, 0, 255, 0, 255, 0, 0, 0 }; // red, green, padding to 4 bytes
+        bmp.insert(bmp.end(), pixels, pixels + 8);
+    }
+    return bmp;
+}
+
+struct posted_task {
+    bool has_mtmd = false;
+    bool has_media = false;
+    llama_tokens text;        // the text tokens
+    size_t n_before_media = 0; // how many come before the first media cell
+};
+
+// The chat route's tasks, as it posts them, for a request without media and one with an image: a server with a
+// projector tokenizes the first as text (has_mtmd false, the same tokens as a server without one gives), the second
+// through mtmd (has_mtmd, the image's cells), whose text before the image has the text tokens of the first.
+static void test_projector_routes(common_params params, const fs::path & work) {
+    params.cache_disk.clear();
+    params.cache_ram_mib = 0;
+    params.lora_adapters.clear();
+    const json text_request = {
+        { "messages", json::array({ { { "role", "user" }, { "content", "Name the colours." } } }) },
+        { "max_tokens", 1 },
+    };
+    json image_request = text_request;
+    image_request["messages"][0]["content"] = json::array({
+        { { "type", "text" }, { "text", "Name the colours." } },
+        { { "type", "image_url" }, { "image_url", { { "url", "data:image/bmp;base64," + base64_encode(tiny_bmp()) } } } },
+    });
+
+    // the task the route posts for `request`; the probe answers it with an error, so nothing is decoded
+    const auto post = [](common_params & params, const json & request) {
+        server_context context;
+        require(context.load_model(params), "could not load the routes fixture");
+        auto channel = context.get_response_reader();
+        std::mutex mutex;
+        std::optional<posted_task> seen;
+        channel.queue_tasks.on_new_task([&](server_task && task) {
+            if (task.type == SERVER_TASK_TYPE_COMPLETION) {
+                posted_task cur;
+                cur.has_mtmd = task.tokens.has_mtmd;
+                for (size_t i = 0; i < task.tokens.size(); ++i) {
+                    if (task.tokens[i] == LLAMA_TOKEN_NULL) {
+                        cur.has_media = true;
+                    } else {
+                        cur.text.push_back(task.tokens[i]);
+                        cur.n_before_media += cur.has_media ? 0 : 1;
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    seen = std::move(cur);
+                }
+                auto error = std::make_unique<server_task_result_error>();
+                error->id = task.id;
+                error->index = task.index;
+                error->err_type = ERROR_TYPE_SERVER;
+                error->err_msg = "probe";
+                channel.queue_results.send(std::move(error));
+            }
+        });
+        channel.queue_tasks.on_update_slots([] {});
+        server_routes routes(params, context);
+        routes.init_routes();
+        routes.update_meta(context);
+        std::thread worker([&] { context.start_loop(); });
+        struct stop {
+            server_context & context;
+            std::thread & worker;
+            ~stop() { context.terminate(); worker.join(); }
+        } stop_worker{context, worker};
+        const std::function<bool()> should_stop = [] { return false; };
+        const server_http_req req{ {}, {}, "/v1/chat/completions", "", request.dump(), {}, should_stop };
+        routes.post_chat_completions(req);
+        std::lock_guard<std::mutex> lock(mutex);
+        require(seen.has_value(), "the chat route posted no completion task");
+        return *seen;
+    };
+
+    const posted_task plain = post(params, text_request);
+    const fs::path mmproj = work / "mmproj-routes.gguf";
+    write_mmproj(mmproj);
+    params.mmproj.path = mmproj.string();
+    const posted_task text = post(params, text_request);
+    const posted_task image = post(params, image_request);
+    require(!plain.has_mtmd && !plain.has_media, "a server without a projector posts text");
+    require(!text.has_mtmd && !text.has_media, "with a projector, a request without media must be tokenized as text");
+    require(text.text == plain.text, "a request without media must give the tokens a server without a projector gives");
+    require(image.has_mtmd && image.has_media, "with a projector, a request with an image must go through mtmd");
+    // the same text up to the image ("<|im_start|>user\nName the colours."), tokenized by mtmd and as text
+    require(image.n_before_media > 8 && image.n_before_media < text.text.size() &&
+            std::equal(image.text.begin(), image.text.begin() + image.n_before_media, text.text.begin()),
+            "mtmd must give the text before an image the tokens the text path gives it");
+}
+
 static void test_restart(const fs::path & work) {
     const fs::path model = work / "model.gguf";
     const fs::path cache = work / "cache";
@@ -529,6 +733,8 @@ static void test_restart(const fs::path & work) {
     require_completion(first_token(params), prefix_tokens, base_token,
             "restart did not restore the exact shared prefix for a different suffix");
     test_import_replacement(params, work);
+    test_projector(params, work);
+    test_projector_routes(params, work);
 
     const fs::path adapter = work / "adapter.gguf";
     write_adapter(adapter, 4.0f);
