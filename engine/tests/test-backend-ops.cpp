@@ -6517,6 +6517,39 @@ struct test_interpolate : public test_case {
     }
 };
 
+// GGML_OP_UPSCALE as a vision tower resizes its learned position embeddings to an image's grid of patches
+// (clip_graph::resize_position_embeddings): the [n_embd, n*n] table viewed as an n x n grid of n_embd channels, permuted
+// (not contiguous), then interpolated to w x h; qwen3vl interpolates bilinearly with aligned corners
+struct test_interpolate_pos_embd : public test_case {
+    const int64_t n_embd;
+    const int64_t n_per_side;
+    const int64_t w;
+    const int64_t h;
+    const ggml_scale_mode mode;
+
+    std::string vars() override {
+        return VARS_TO_STR5(n_embd, n_per_side, w, h, mode);
+    }
+
+    test_interpolate_pos_embd(int64_t n_embd = 64, int64_t n_per_side = 48, int64_t w = 32, int64_t h = 20,
+            ggml_scale_mode mode = ggml_scale_mode(GGML_SCALE_MODE_BILINEAR | GGML_SCALE_FLAG_ALIGN_CORNERS))
+        : n_embd(n_embd), n_per_side(n_per_side), w(w), h(h), mode(mode) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_per_side*n_per_side);
+        ggml_set_name(a, "a");
+
+        ggml_tensor * grid = ggml_reshape_3d(ctx, a, n_embd, n_per_side, n_per_side);
+        grid = ggml_permute(ctx, grid, 2, 0, 1, 3);
+        ggml_set_name(grid, "a_grid");
+
+        ggml_tensor * out = ggml_interpolate(ctx, grid, w, h, n_embd, 1, mode);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 // GGML_OP_GROUP_NORM
 struct test_group_norm : public test_case {
     const ggml_type type;
@@ -9302,6 +9335,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_interpolate(GGML_TYPE_F32, {1, 4, 3, 2}, {2, 8, 3, 2}, (ggml_scale_mode)(mode | GGML_SCALE_FLAG_ALIGN_CORNERS)));
         test_cases.emplace_back(new test_interpolate(GGML_TYPE_F32, {4, 1, 3, 2}, {1, 1, 3, 2}, (ggml_scale_mode)(mode | GGML_SCALE_FLAG_ALIGN_CORNERS)));
     }
+    // a qwen3vl grid of 48 x 48 position embeddings resized to smaller, larger and mixed images, and the default mode
+    for (const auto & wh : std::vector<std::array<int64_t, 2>>{ {32, 20}, {64, 80}, {72, 36}, {1, 1} }) {
+        test_cases.emplace_back(new test_interpolate_pos_embd(64, 48, wh[0], wh[1]));
+    }
+    test_cases.emplace_back(new test_interpolate_pos_embd(64, 48, 32, 20,
+            ggml_scale_mode(GGML_SCALE_MODE_BILINEAR | GGML_SCALE_FLAG_ANTIALIAS)));
 
     test_cases.emplace_back(new test_sum());
     test_cases.emplace_back(new test_sum(GGML_TYPE_F32, {11, 5, 6, 3}, {0, 2, 1, 3}));  // row-contiguous but non-contiguous
