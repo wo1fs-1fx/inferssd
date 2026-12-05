@@ -506,6 +506,13 @@ void ggml_metal_encoder_set_threadgroup_memory_size(ggml_metal_encoder_t encoder
 }
 
 void ggml_metal_encoder_dispatch_threadgroups(ggml_metal_encoder_t encoder, int tg0, int tg1, int tg2, int tptg0, int tptg1, int tptg2) {
+    // A grid's threads along a dimension are counted in 32 bits: one of 2^32 or more runs only its count modulo 2^32
+    // and leaves the rest of its work undone without an error (a negative count, from an int that overflowed, is such
+    // a grid too). An op whose grid can grow that far splits itself into several dispatches (ggml_metal_op_cpy).
+    GGML_ASSERT((uint64_t) (uint32_t) tg0*(uint32_t) tptg0 < (1ull << 32) &&
+                (uint64_t) (uint32_t) tg1*(uint32_t) tptg1 < (1ull << 32) &&
+                (uint64_t) (uint32_t) tg2*(uint32_t) tptg2 < (1ull << 32) &&
+                tg0 >= 0 && tg1 >= 0 && tg2 >= 0 && "a Metal grid of 2^32 threads or more along a dimension");
     [encoder->obj dispatchThreadgroups:MTLSizeMake(tg0, tg1, tg2) threadsPerThreadgroup:MTLSizeMake(tptg0, tptg1, tptg2)];
 }
 
