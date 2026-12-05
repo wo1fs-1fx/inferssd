@@ -2112,8 +2112,8 @@ static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
         /*.nb13  =*/ nb13,
         /*.ne0   =*/ ne0,
         /*.ne1   =*/ ne1,
-        /*.r2    =*/ (int16_t) (ne12/ne02),
-        /*.r3    =*/ (int16_t) (ne13/ne03),
+        /*.r2    =*/ (int32_t) (ne12/ne02),
+        /*.r3    =*/ (int32_t) (ne13/ne03),
     };
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
@@ -2156,8 +2156,8 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
     GGML_ASSERT(ne12 % ne02 == 0);
     GGML_ASSERT(ne13 % ne03 == 0);
 
-    const int16_t r2 = ne12/ne02;
-    const int16_t r3 = ne13/ne03;
+    const int32_t r2 = ne12/ne02;
+    const int32_t r3 = ne13/ne03;
 
     // find the break-even point where the matrix-matrix kernel becomes more efficient compared
     // to the matrix-vector kernel

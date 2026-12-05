@@ -450,8 +450,8 @@ typedef struct {
     uint64_t nb13;
     int32_t  ne0;
     int32_t  ne1;
-    int16_t  r2;
-    int16_t  r3;
+    int32_t  r2; // ne12/ne02: a batch of 32768 or more broadcast over one matrix wrapped in 16 bits
+    int32_t  r3;
 } ggml_metal_kargs_mul_mm;
 
 typedef struct {
@@ -472,8 +472,8 @@ typedef struct {
     int32_t  ne0;
     int32_t  ne1;
     int32_t  nr0;
-    int16_t  r2;
-    int16_t  r3;
+    int32_t  r2; // ne12/ne02: a batch of 32768 or more broadcast over one matrix wrapped in 16 bits
+    int32_t  r3;
 } ggml_metal_kargs_mul_mv;
 
 typedef struct {
@@ -493,8 +493,8 @@ typedef struct {
     uint64_t nb13;
     int32_t  ne0;
     int32_t  ne1;
-    int16_t  r2;
-    int16_t  r3;
+    int32_t  r2; // ne12/ne02: a batch of 32768 or more broadcast over one matrix wrapped in 16 bits
+    int32_t  r3;
 } ggml_metal_kargs_mul_mv_ext;
 
 typedef struct {
@@ -523,8 +523,8 @@ typedef struct {
     int32_t  ne21;
     int32_t  ne0;
     int32_t  ne1;
-    int16_t  r2;
-    int16_t  r3;
+    int32_t  r2; // ne12/ne02: a batch of 32768 or more broadcast over one matrix wrapped in 16 bits
+    int32_t  r3;
 } ggml_metal_kargs_mul_mm_id;
 
 typedef struct {
