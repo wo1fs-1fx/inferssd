@@ -710,6 +710,80 @@ static void test_projector_routes(common_params params, const fs::path & work) {
             "mtmd must give the text before an image the tokens the text path gives it");
 }
 
+// The first token of a prompt with media, posted to the slots as it is.
+static completion first_token(server_context & server, server_tokens tokens) {
+    auto reader = server.get_response_reader();
+    server_task task(SERVER_TASK_TYPE_COMPLETION);
+    task.id = reader.get_new_id();
+    task.id_slot = -1;
+    task.tokens = std::move(tokens);
+    task.params.n_predict = 1;
+    task.params.stream = false;
+    task.params.return_tokens = true;
+    task.params.sampling.temp = 0;
+    reader.post_task(std::move(task));
+    const auto result = receive(reader);
+    const auto * done = dynamic_cast<const server_task_result_cmpl_final *>(result.get());
+    require(done && done->tokens.size() == 1, "the request with media did not complete with exactly one token");
+    return {done->n_prompt_tokens_cache, done->tokens.front()};
+}
+
+// A picture added to a conversation of text. With a projector loaded, a request with media takes the slot's cached ids
+// for its text as a request of text alone does: here the slot holds a prompt whose text a later request renders into
+// other tokens (the split and merged spellings of test_live_slot_text_reuse, as a reply rendered back into the next
+// turn's history), and the request that adds an image after that text extends the slot's prompt (385 cached tokens,
+// not the 96 before the spelling parts), and so does the next request around the same image. On a model whose memory
+// cannot go back inside the slot's prompt (a recurrent one), parting there prefilled the whole conversation again.
+static void test_projector_media_reuse(common_params params, const fs::path & work) {
+    params.cache_disk.clear();
+    params.cache_ram_mib = 0;
+    params.lora_adapters.clear();
+    const fs::path mmproj = work / "mmproj-media.gguf";
+    write_mmproj(mmproj);
+    params.mmproj.path = mmproj.string();
+    server_run server(params);
+
+    // the fixture projector's chunk for a 2 x 2 BMP, as the chat route tokenizes an image
+    auto mparams = mtmd_context_params_default();
+    mparams.use_gpu = false;
+    mparams.print_timings = false;
+    mparams.warmup = false;
+    mparams.n_threads = 1;
+    std::unique_ptr<mtmd_context, decltype(&mtmd_free)> mctx(
+            mtmd_init_from_file(mmproj.string().c_str(), llama_get_model(server.server.get_llama_context()), mparams),
+            mtmd_free);
+    require(bool(mctx), "could not load the projector fixture for the image");
+    const auto bmp = tiny_bmp();
+    server_tokens image = process_mtmd_prompt(mctx.get(), mtmd_default_marker(), { raw_buffer(bmp.begin(), bmp.end()) });
+    size_t at = 0;
+    while (at < image.size() && image[at] != LLAMA_TOKEN_NULL) {
+        at++;
+    }
+    require(at < image.size(), "the fixture image must give media cells");
+    const auto & chunk = image.find_chunk(at);
+    const int n_image = (int) mtmd_input_chunk_get_n_tokens(chunk.get());
+
+    const auto split = make_prompt(3 + 'y', prompt_tokens + 1);
+    auto merged = split;
+    merged[prefix_tokens] = merged_token;
+    merged.erase(merged.begin() + prefix_tokens + 1);
+    // `before`, the image, then `after` tokens of text
+    const auto with_image = [&](const llama_tokens & before, int after) {
+        server_tokens tokens(before, true);
+        tokens.push_back(chunk.get());
+        for (int i = 0; i < after; ++i) {
+            tokens.push_back(base_token);
+        }
+        return tokens;
+    };
+
+    require_completion(first_token(server.server, split, {}, -1), 0, base_token, "cold request with a projector failed");
+    require_completion(first_token(server.server, with_image(merged, 4)), prompt_tokens + 1, base_token,
+            "a request with an image must take the slot's cached ids for the text before it");
+    require_completion(first_token(server.server, with_image(merged, 8)), prompt_tokens + 1 + n_image + 4, base_token,
+            "a later request with the same image must take the slot's cached ids around it");
+}
+
 static void test_restart(const fs::path & work) {
     const fs::path model = work / "model.gguf";
     const fs::path cache = work / "cache";
@@ -735,6 +809,7 @@ static void test_restart(const fs::path & work) {
     test_import_replacement(params, work);
     test_projector(params, work);
     test_projector_routes(params, work);
+    test_projector_media_reuse(params, work);
 
     const fs::path adapter = work / "adapter.gguf";
     write_adapter(adapter, 4.0f);

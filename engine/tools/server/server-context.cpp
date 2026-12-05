@@ -1566,16 +1566,27 @@ private:
 
     // The prompt takes the slot's cached token ids where its text continues them (server_tokens_reuse_text): a
     // follow-up whose history renders the previous reply back into other tokens then extends the slot's prompt
-    // instead of parting from it inside the reply and prefilling the reply again. A prompt of text alone only: with a
-    // multimodal projector loaded the slot's tokens have has_mtmd whatever they hold, and their text is reused while
-    // they hold no media.
+    // instead of parting from it inside the reply and prefilling the reply again. With a multimodal projector loaded
+    // the slot's tokens have has_mtmd whatever they hold: a prompt of text alone takes their text while they hold no
+    // media, and a prompt with media takes it run by run (reuse_cached_text_runs).
     void reuse_cached_text(const server_slot & slot, server_task & task) {
-        if (task.type != SERVER_TASK_TYPE_COMPLETION || !task.params.cache_prompt || task.tokens.has_mtmd ||
-                slot.prompt.tokens.empty()) {
+        if (task.type != SERVER_TASK_TYPE_COMPLETION || !task.params.cache_prompt || slot.prompt.tokens.empty()) {
             return;
         }
         const size_t n_before = slot.prompt.tokens.get_common_prefix(task.tokens);
         if (n_before == slot.prompt.tokens.size()) {
+            return;
+        }
+        // text for normal and byte tokens only: the chat prompt keeps a control token's spelling in content literal
+        const auto piece = [&](llama_token t) {
+            const auto attr = llama_vocab_get_attr(vocab, t);
+            const bool text = (attr & (LLAMA_TOKEN_ATTR_NORMAL | LLAMA_TOKEN_ATTR_BYTE)) &&
+                !(attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED | LLAMA_TOKEN_ATTR_UNKNOWN |
+                          LLAMA_TOKEN_ATTR_UNUSED));
+            return text ? common_token_to_piece(ctx, t, false) : std::string();
+        };
+        if (task.tokens.has_mtmd) {
+            reuse_cached_text_runs(slot, task, n_before, piece);
             return;
         }
         // the slot's tokens one by one (get_tokens() asserts on has_mtmd); a media cell has no text to take
@@ -1584,14 +1595,7 @@ private:
             return;
         }
         llama_tokens tokens = task.tokens.get_tokens();
-        // text for normal and byte tokens only: the chat prompt keeps a control token's spelling in content literal
-        const size_t n_after = server_tokens_reuse_text(cached, tokens, [&](llama_token t) {
-            const auto attr = llama_vocab_get_attr(vocab, t);
-            const bool text = (attr & (LLAMA_TOKEN_ATTR_NORMAL | LLAMA_TOKEN_ATTR_BYTE)) &&
-                !(attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED | LLAMA_TOKEN_ATTR_UNKNOWN |
-                          LLAMA_TOKEN_ATTR_UNUSED));
-            return text ? common_token_to_piece(ctx, t, false) : std::string();
-        });
+        const size_t n_after = server_tokens_reuse_text(cached, tokens, piece);
         if (n_after == n_before) {
             return;
         }
@@ -1607,6 +1611,81 @@ private:
         SLT_INF(slot, "prompt text continues the cached tokens: shared %zu -> %zu of %zu cached tokens, prompt %zu -> %zu tokens\n",
                 n_before, n_after, slot.prompt.tokens.size(), task.tokens.size(), tokens.size());
         task.tokens = server_tokens(tokens, false);
+    }
+
+    // A prompt with media takes the slot's cached ids run by run. The slot's tokens and the prompt's are walked side by
+    // side from the start, as runs of text and media chunks: a run of text the slot holds at the same place takes the
+    // cached ids where its text continues them, as a prompt of text alone does, and the walk goes on past it only when
+    // the run became the slot's run whole, and past a media chunk only when the slot holds the same media there (its id
+    // and size, as get_common_prefix() matches them). A request that adds a picture to a conversation of text then
+    // extends the slot's prompt as the text request before it did, instead of parting from it inside the first reply
+    // the history renders back into other tokens and, on a model whose memory cannot go back there (a recurrent one),
+    // prefilling the whole conversation again; and a later request with the same picture does the same around it.
+    void reuse_cached_text_runs(const server_slot & slot, server_task & task, size_t n_before,
+            const std::function<std::string(llama_token)> & piece) {
+        const server_tokens & cached = slot.prompt.tokens;
+        const server_tokens & prompt = task.tokens;
+        const auto same_media = [](const mtmd::input_chunk_ptr & a, const mtmd::input_chunk_ptr & b) {
+            return std::string(mtmd_input_chunk_get_id(a.get())) == mtmd_input_chunk_get_id(b.get()) &&
+                mtmd_input_chunk_get_n_tokens(a.get()) == mtmd_input_chunk_get_n_tokens(b.get());
+        };
+        server_tokens rebuilt(llama_tokens(), true);
+        bool parted = false;
+        bool changed = false;
+        size_t ic = 0; // where the slot's tokens are, while the walk has not parted from them
+        for (size_t ip = 0; ip < prompt.size(); ) {
+            if (prompt[ip] == LLAMA_TOKEN_NULL) {
+                const auto & chunk = prompt.find_chunk(ip);
+                const size_t n = mtmd_input_chunk_get_n_tokens(chunk.get());
+                parted = parted || ic >= cached.size() || cached[ic] != LLAMA_TOKEN_NULL ||
+                    !same_media(cached.find_chunk(ic), chunk);
+                ic += n;
+                rebuilt.push_back(chunk.get());
+                ip += n;
+                continue;
+            }
+            llama_tokens text;
+            for (; ip < prompt.size() && prompt[ip] != LLAMA_TOKEN_NULL; ++ip) {
+                text.push_back(prompt[ip]);
+            }
+            if (!parted) {
+                llama_tokens run;
+                for (; ic < cached.size() && cached[ic] != LLAMA_TOKEN_NULL; ++ic) {
+                    run.push_back(cached[ic]);
+                }
+                size_t n_same = 0;
+                while (n_same < run.size() && n_same < text.size() && run[n_same] == text[n_same]) {
+                    n_same++;
+                }
+                const size_t n_text = text.size();
+                const size_t n_after = server_tokens_reuse_text(run, text, piece);
+                if (n_after > n_same) {
+                    // the run's tokens [n_same, end of the replaced text) became the cached [n_same, n_after); the
+                    // points before the run moved with the runs before it, so the run starts where the rebuilt
+                    // prompt ends
+                    const int64_t at = int64_t(rebuilt.size());
+                    const int64_t delta = int64_t(text.size()) - int64_t(n_text);
+                    const int64_t replaced_end = at + int64_t(n_after) - delta;
+                    task.points.replaced(at + int64_t(n_same), replaced_end, delta);
+                    if (task.n_conversation_prefix >= replaced_end) {
+                        task.n_conversation_prefix += delta;
+                    } else if (task.n_conversation_prefix > at + int64_t(n_same)) {
+                        task.n_conversation_prefix = 0; // ends inside the replaced text: unknown
+                    }
+                    changed = true;
+                }
+                parted = n_after != run.size() || n_after != text.size();
+            }
+            for (const llama_token t : text) {
+                rebuilt.push_back(t);
+            }
+        }
+        if (!changed) {
+            return;
+        }
+        SLT_INF(slot, "prompt text around its media continues the cached tokens: shared %zu -> %zu of %zu cached tokens, prompt %zu -> %zu tokens\n",
+                n_before, cached.get_common_prefix(rebuilt), cached.size(), prompt.size(), rebuilt.size());
+        task.tokens = std::move(rebuilt);
     }
 
     server_slot * get_available_slot(server_task & task, const server_task_lora & task_lora) {
