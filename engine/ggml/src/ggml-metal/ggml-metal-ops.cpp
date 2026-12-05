@@ -685,6 +685,7 @@ int ggml_metal_op_acc(ggml_metal_op_t ctx, int idx) {
             /*.nb1  =*/ nb1,
             /*.nb2  =*/ nb2,
             /*.nb3  =*/ nb3,
+            /*.tg0  =*/ 0,
         };
 
         ggml_metal_encoder_set_pipeline(enc, pipeline);
@@ -1808,6 +1809,7 @@ int ggml_metal_op_set(ggml_metal_op_t ctx, int idx) {
             /*.nb1  =*/ nb1,
             /*.nb2  =*/ nb2,
             /*.nb3  =*/ nb3,
+            /*.tg0  =*/ 0,
         };
 
         ggml_metal_encoder_set_pipeline(enc, pipeline);
@@ -1870,6 +1872,7 @@ int ggml_metal_op_set(ggml_metal_op_t ctx, int idx) {
         /*.nb1  =*/ pnb1,
         /*.nb2  =*/ pnb2,
         /*.nb3  =*/ pnb3,
+        /*.tg0  =*/ 0,
     };
 
     const int nw0 = nrptg == 1 ? (nk0 + nth - 1)/nth : 1;
@@ -1945,16 +1948,26 @@ int ggml_metal_op_cpy(ggml_metal_op_t ctx, int idx) {
         /*.nb1  =*/ nb1,
         /*.nb2  =*/ nb2,
         /*.nb3  =*/ nb3,
+        /*.tg0  =*/ 0,
     };
 
     const int nw0 = nrptg == 1 ? (nk0 + nth - 1)/nth : 1;
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
-    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         2);
 
-    ggml_metal_encoder_dispatch_threadgroups(enc, nw0*(ne01 + nrptg - 1)/nrptg, ne02, ne03, nth, nrptg, 1);
+    // A grid's threads along x are counted in 32 bits: one of 2^32 or more runs only its count modulo 2^32, and the
+    // rest of the copy is never written (on an M3 Ultra a copy of 66000 rows of 66048 halves wrote 98 million of its
+    // 4.36 billion values). A copy of that many runs as several dispatches of under 2^31 threads along x, each from
+    // threadgroup tg0 on; any other copy is one dispatch, as before.
+    const int64_t ntg_x  = int64_t(nw0)*((int64_t(ne01) + nrptg - 1)/nrptg);
+    const int64_t max_tg = std::max<int64_t>(1, (int64_t(1) << 31)/nth);
+    for (int64_t tg0 = 0; tg0 < ntg_x; tg0 += max_tg) {
+        args.tg0 = tg0;
+        ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_dispatch_threadgroups(enc, (int) std::min(max_tg, ntg_x - tg0), ne02, ne03, nth, nrptg, 1);
+    }
 
     return 1;
 }

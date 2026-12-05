@@ -7508,8 +7508,10 @@ kernel void kernel_cpy_t_t(
         ushort3   ntg[[threads_per_threadgroup]]) {
     const int i03 = tgpig[2];
     const int i02 = tgpig[1];
-    const int i01 = ntg[1] == 1 ? tgpig[0]%args.ne01 : tgpig[0]*ntg[1] + tiitg/ntg[0];
-    const int iw0 = ntg[1] == 1 ? tgpig[0]/args.ne01 : 0;
+    // a copy too big for one dispatch runs as several, each from threadgroup args.tg0 on (ggml_metal_op_cpy)
+    const int64_t tgx = args.tg0 + tgpig[0];
+    const int i01 = ntg[1] == 1 ? tgx%args.ne01 : tgx*ntg[1] + tiitg/ntg[0];
+    const int iw0 = ntg[1] == 1 ? tgx/args.ne01 : 0;
 
     const int64_t n = i03*args.ne02*args.ne01*args.ne00 + i02*args.ne01*args.ne00 + i01*args.ne00;
 
@@ -7556,8 +7558,10 @@ kernel void kernel_cpy_f32_q(
         ushort3   ntg[[threads_per_threadgroup]]) {
     const int i03 = tgpig[2];
     const int i02 = tgpig[1];
-    const int i01 = ntg[1] == 1 ? tgpig[0]%args.ne01 : tgpig[0]*ntg[1] + tiitg/ntg[0];
-    const int iw0 = ntg[1] == 1 ? tgpig[0]/args.ne01 : 0;
+    // a copy too big for one dispatch runs as several, each from threadgroup args.tg0 on (ggml_metal_op_cpy)
+    const int64_t tgx = args.tg0 + tgpig[0];
+    const int i01 = ntg[1] == 1 ? tgx%args.ne01 : tgx*ntg[1] + tiitg/ntg[0];
+    const int iw0 = ntg[1] == 1 ? tgx/args.ne01 : 0;
 
     const int64_t n = i03*args.ne02*args.ne01*args.ne00 + i02*args.ne01*args.ne00 + i01*args.ne00;
 
@@ -7597,8 +7601,10 @@ kernel void kernel_cpy_q_f32(
         ushort3   ntg[[threads_per_threadgroup]]) {
     const int i03 = tgpig[2];
     const int i02 = tgpig[1];
-    const int i01 = ntg[1] == 1 ? tgpig[0]%args.ne01 : tgpig[0]*ntg[1] + tiitg/ntg[0];
-    const int iw0 = ntg[1] == 1 ? tgpig[0]/args.ne01 : 0;
+    // a copy too big for one dispatch runs as several, each from threadgroup args.tg0 on (ggml_metal_op_cpy)
+    const int64_t tgx = args.tg0 + tgpig[0];
+    const int i01 = ntg[1] == 1 ? tgx%args.ne01 : tgx*ntg[1] + tiitg/ntg[0];
+    const int iw0 = ntg[1] == 1 ? tgx/args.ne01 : 0;
 
     const int64_t n = i03*args.ne02*args.ne01*args.ne00 + i02*args.ne01*args.ne00 + i01*args.ne00;
 

@@ -281,6 +281,7 @@ typedef struct {
     uint64_t nb1;
     uint64_t nb2;
     uint64_t nb3;
+    int64_t  tg0; // the first threadgroup along x of this dispatch: ggml_metal_op_cpy splits a big copy
 } ggml_metal_kargs_cpy;
 
 typedef struct {
