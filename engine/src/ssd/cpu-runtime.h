@@ -402,12 +402,14 @@ struct llama_ssd_metal_experts {
     std::vector<std::unique_ptr<llama_ssd_metal_resolve_node>> nodes;
     uint64_t imports = 0;                    // changes with every import: a graph built before it is not reused
     uint64_t made = 0, reimports = 0;        // layers imported, and imports dropped for a changed range
+    uint64_t released = 0, prompts = 0;      // imports dropped before a prompt pass, and the prompt passes that dropped some
     bool failed = false;
 
     ~llama_ssd_metal_experts() {
         if (dev) {
-            std::fprintf(stderr, "[ssd_metal_experts] layers imported=%llu dropped for a changed range=%llu\n",
-                (unsigned long long) made, (unsigned long long) reimports);
+            std::fprintf(stderr, "[ssd_metal_experts] layers imported=%llu dropped for a changed range=%llu "
+                "released before a prompt=%llu (prompts %llu)\n", (unsigned long long) made, (unsigned long long) reimports,
+                (unsigned long long) released, (unsigned long long) prompts);
         }
         for (auto & l : layers) { if (l && l->buffer) { ggml_backend_buffer_free(l->buffer); } }
         if (io_buffer) { ggml_backend_buffer_free(io_buffer); }
@@ -476,6 +478,27 @@ struct llama_ssd_metal_experts {
             dropped = true; ++reimports;
         }
         if (dropped) { ++imports; }
+        return imports;
+    }
+
+    bool holds() const {
+        for (const auto & l : layers) { if (l && l->buffer) { return true; } }
+        return false;
+    }
+    // Before a prompt pass, which computes no expert on the GPU: every import goes, and the next decode graph imports
+    // again what it reads. A live import keeps the pages of a slot the cache discards (the slot's old memory stays until
+    // the import goes), so while the imports lived the slots the cache gives back for a prompt's room would free nothing,
+    // and its guard, seeing no room come back, would go on giving back slots until the cache was empty. Between graphs
+    // only (the GPU has finished the last one).
+    uint64_t release() {
+        bool dropped = false;
+        for (auto & l : layers) {
+            if (!l || !l->buffer) { continue; }
+            ggml_backend_buffer_free(l->buffer); l->buffer = nullptr;
+            for (auto & v : l->view) { v = nullptr; }
+            dropped = true; ++released;
+        }
+        if (dropped) { ++imports; ++prompts; }
         return imports;
     }
 
@@ -551,6 +574,18 @@ struct llama_ssd_executor_group {
         if (!llama_ssd_metal_experts_wanted() || executors.size() != 1) { return nullptr; }
         if (!metal) { metal = std::make_unique<llama_ssd_metal_experts>(); }
         return metal->failed ? nullptr : metal.get();
+    }
+    // Whether the GPU holds imports of the RAM cache (without creating the GPU path's state).
+    bool metal_holds() {
+        if (!metal || metal->failed || executors.empty()) { return false; }
+        std::lock_guard<std::mutex> lock(primary().mutex);
+        return metal->holds();
+    }
+    // Before a prompt pass, once the last graph has finished: every import released (llama_ssd_metal_experts::release).
+    void metal_release() {
+        if (!metal || metal->failed || executors.empty()) { return; }
+        std::lock_guard<std::mutex> lock(primary().mutex);
+        metal->release();
     }
     // Before a graph is built or reused: the imports, at the sink's current generation (0 without the GPU path).
     uint64_t metal_refresh() {

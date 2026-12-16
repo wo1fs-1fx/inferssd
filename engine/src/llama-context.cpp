@@ -3694,8 +3694,18 @@ llm_graph_params llama_context::graph_params(
         /*.n_ctx_reserve =*/ sched_reserve_n_ctx ? sched_reserve_n_ctx : cparams.n_ctx,
     };
     params.mtp_h = gtype == LLM_GRAPH_TYPE_DECODER_MTP ? &mtp_h : nullptr;
-    // the GPU's imports of the RAM cache (SSDTEST_METAL_EXPERTS): a graph built on older ones is not reused
-    params.ssd_metal_imports = cpu_sink_runtime && cpu_sink_enabled && cpu_sink_decode_active ? cpu_sink_runtime->metal_refresh() : 0;
+    // the GPU's imports of the RAM cache (SSDTEST_METAL_EXPERTS): a graph built on older ones is not reused. A prompt
+    // pass computes no expert on the GPU, and while an import lives the slots the cache gives back for the prompt's room
+    // keep their pages: it releases them all first, once the last graph has finished (decode imports them again).
+    params.ssd_metal_imports = 0;
+    if (cpu_sink_runtime && cpu_sink_enabled) {
+        if (cpu_sink_decode_active) {
+            params.ssd_metal_imports = cpu_sink_runtime->metal_refresh();
+        } else if (cpu_sink_runtime->metal_holds()) {
+            ggml_backend_sched_synchronize(sched.get());
+            cpu_sink_runtime->metal_release();
+        }
+    }
     return params;
 }
 
