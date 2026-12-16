@@ -547,27 +547,74 @@ struct expert_cache {
         const uint64_t started = ggml_time_us();
         const uint64_t released_before = stats.released_bytes;
         const auto idle = [](const entry & e) { return e.enabled && !e.leases && !e.reserved && !e.protected_now && !e.inflight; };
-        const auto give_back = [&](size_t index) {
+        // A slot's pages given back (before_discard first: an import of them would keep the old ones), and its expert.
+        const auto discard = [&](size_t index) {
             entry & e = entries[index];
-            if (e.resident) {
-                if (arena && before_discard) { before_discard(before_discard_arg, index, 1); }
-                if (!arena || !ssd::platform::arena_discard(arena + index * stride, stride)) {
-                    const auto error = detail::cache_sys_error("CPU sink cache slot discard");
-                    release();
-                    throw error;
-                }
-                e.resident = false;
-                e.was_released = true;
-                stats.committed_bytes -= stride;
-                stats.released_bytes = add(stats.released_bytes, stride);
+            if (!e.resident) { return; }
+            if (arena && before_discard) { before_discard(before_discard_arg, index, 1); }
+            if (!arena || !ssd::platform::arena_discard(arena + index * stride, stride)) {
+                const auto error = detail::cache_sys_error("CPU sink cache slot discard");
+                release();
+                throw error;
             }
-            if (e.valid) {
-                e.valid = false;
-                stats.valid_bytes -= stride;
-                ++stats.evictions;
-            }
-            e.enabled = false;
+            e.resident = false;
+            e.was_released = true;
+            stats.committed_bytes -= stride;
+            stats.released_bytes = add(stats.released_bytes, stride);
+        };
+        const auto evict = [&](size_t index) {
+            entry & e = entries[index];
+            if (!e.valid) { return; }
+            e.valid = false;
+            stats.valid_bytes -= stride;
+            ++stats.evictions;
+        };
+        const auto give_back = [&](size_t index) {
+            discard(index);
+            evict(index);
+            entries[index].enabled = false;
             stats.enabled_bytes -= stride;
+        };
+        // A device that reads each layer's enabled slots as one range from its first (device_spare) reaches none past a
+        // slot given back. Such a cache gives back each layer's highest slots instead, and a victim below them takes the
+        // expert of the one given back (its bytes and its entry): the slots stay one range from the first and the experts
+        // evicted are the victims', as without the device. A victim stays where it is, a hole, when the highest slot is
+        // busy (not idle, lent or read ahead), or holds an expert while the victim's pages are not committed: a shrink
+        // commits no page. An empty highest slot goes instead of its victim, empty too.
+        const bool compact = device_spare && arena && !tier_caches;
+        size_t moved = 0;
+        const auto move = [&](size_t from, size_t to) {
+            entry & a = entries[from];
+            entry & b = entries[to];
+            evict(to);
+            std::memcpy(arena + to * stride, arena + from * stride, stride);
+            for (int role = 0; role < 3; ++role) { b.source[role] = a.source[role]; }
+            b.id = a.id; b.layer_index = a.layer_index; b.last_touch = a.last_touch; b.generation = a.generation;
+            b.valid = true; b.prefetched = false;
+            a.valid = false; // the expert lives on in `to`: no eviction
+            ++moved;
+        };
+        // `count` of layer `item`'s slots given back, `victims` (coldest first, enabled and idle) the experts evicted.
+        const auto give_back_layer = [&](const layer & item, const size_t * victims, size_t count) {
+            std::vector<uint8_t> victim(item.count, 0);
+            for (size_t k = 0; k < count; ++k) { victim[victims[k] - item.begin] = 1; }
+            size_t hi = item.begin + item.count, next = 0;
+            for (size_t done = 0; done < count; ++done) {
+                while (next < count && !victim[victims[next] - item.begin]) { ++next; }
+                if (next == count) { break; }
+                while (hi > item.begin && !entries[hi - 1].enabled) { --hi; }
+                const size_t v = victims[next], t = hi - 1; // v is enabled: the layer has a highest enabled slot
+                if (victim[t - item.begin]) { victim[t - item.begin] = 0; give_back(t); continue; }
+                const entry & top = entries[t];
+                if (!idle(top) || top.lent || top.prefetched || entries[v].lent || (top.valid && !entries[v].resident)) {
+                    victim[v - item.begin] = 0;
+                    give_back(v);
+                    continue;
+                }
+                if (top.valid) { move(t, v); } // else empty, and so is v (an empty slot is colder than any expert)
+                victim[v - item.begin] = 0;
+                give_back(t);
+            }
         };
         for (size_t layer_index = 0; layer_index < layers.size(); ++layer_index) {
             const auto & item = layers[layer_index];
@@ -584,6 +631,7 @@ struct expert_cache {
             if (have <= wanted) { continue; }
             std::sort(candidates.begin(), candidates.end(), [&](size_t a, size_t b) { return colder(a, b); });
             const size_t count = std::min(have - wanted, candidates.size());
+            if (compact) { give_back_layer(item, candidates.data(), count); continue; }
             for (size_t offset = 0; offset < count; ++offset) { give_back(candidates[offset]); }
         }
         // For room (a guard's reclaim): what a layer could not give, its slots past its share busy (a run's leases, a
@@ -595,7 +643,16 @@ struct expert_cache {
             std::vector<size_t> others;
             for (size_t index = 0; index < entries.size(); ++index) { if (idle(entries[index])) { others.push_back(index); } }
             std::sort(others.begin(), others.end(), [&](size_t a, size_t b) { return colder(a, b); });
-            for (size_t k = 0; k < others.size() && left > target; ++k, --left) { give_back(others[k]); }
+            for (size_t k = 0; k < others.size() && left > target; ++k) {
+                const size_t x = others[k];
+                const layer * owner = nullptr;
+                if (compact) {
+                    if (!entries[x].enabled) { continue; } // given back already, as its layer's highest
+                    for (const auto & l : layers) { if (x >= l.begin && x < l.begin + l.count) { owner = &l; break; } }
+                }
+                if (owner) { give_back_layer(*owner, &x, 1); } else { give_back(x); }
+                --left;
+            }
         }
         const size_t after = enabled_slots();
         if (strict && after != target) {
@@ -605,11 +662,13 @@ struct expert_cache {
             ++stats.shrink_ops;
             if (guard_reclaim) { ++stats.guard_reclaims; }
             stats.shrink_us = add(stats.shrink_us, ggml_time_us() - started);
+            char moves[48] = {};
+            if (compact) { std::snprintf(moves, sizeof(moves), " moved=%zu", moved); }
             std::fprintf(stderr,
-                    "[ssd_cpu_sink_cache] cache_shrink=1 reason=%s target_slots=%zu before_slots=%zu after_slots=%zu released_bytes=%llu valid_bytes=%llu\n",
+                    "[ssd_cpu_sink_cache] cache_shrink=1 reason=%s target_slots=%zu before_slots=%zu after_slots=%zu released_bytes=%llu valid_bytes=%llu%s\n",
                     reason, target, before, after,
                     (unsigned long long) (stats.released_bytes - released_before),
-                    (unsigned long long) stats.valid_bytes);
+                    (unsigned long long) stats.valid_bytes, moves);
         }
         return after;
     }

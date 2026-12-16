@@ -162,5 +162,96 @@ int main() {
         try { c.shrink_to(4, false, "test", true); } catch (const std::runtime_error &) { refused = true; }
         require(refused);
     }
+    {
+        // A cache that keeps a stand-in for a device (device_spare: each layer's first slot, never enabled) gives back
+        // each layer's highest slots, and the victims below them take their experts, bytes and entries, so that the
+        // enabled slots stay one range from the first; the experts evicted are the coldest, as without the device.
+        const size_t page = ssd::platform::page_size();
+        const size_t stride = 3 * page, slots = 8;
+        char * arena = static_cast<char *>(ssd::platform::arena_reserve(slots * stride, stride));
+        require(arena != nullptr);
+        // the arena is the test's: a cache must not release it
+        const auto drop = [](sink_cache * p) { p->arena = nullptr; delete p; };
+        auto fresh = [&](bool spare) {
+            std::unique_ptr<sink_cache, decltype(drop)> c(new sink_cache(configuration), drop);
+            c->partial_reclaim = true; c->stride = stride; c->arena = arena; c->device_spare = spare ? 1 : 0;
+            for (int role = 0; role < 3; ++role) { c->role_bytes[role] = page; }
+            sink_cache::layer l; l.id = 1; l.begin = 0; l.count = slots; c->layers.push_back(l);
+            c->entries.resize(slots);
+            for (size_t i = 1; i < slots; ++i) {
+                require(ssd::platform::arena_commit(arena + i * stride, stride));
+                std::memset(arena + i * stride, int(i), stride);
+                auto & x = c->entries[i]; x.layer_index = 0; x.id = int32_t(10 + i);
+                x.valid = x.resident = x.enabled = true; x.last_touch = 100 + i;
+            }
+            c->stats.enabled_bytes = c->stats.committed_bytes = c->stats.valid_bytes = (slots - 1) * stride;
+            return c;
+        };
+        auto filled = [&](size_t slot, int with) {
+            for (size_t b = 0; b < stride; b += page) { if (arena[slot * stride + b] != char(with)) { return false; } }
+            return arena[slot * stride + stride - 1] == char(with);
+        };
+        {
+            auto c = fresh(true);
+            c->entries[2].last_touch = 1; c->entries[4].last_touch = 2; // the coldest: experts 12 and 14
+            require(c->shrink_to(5, false, "test", true) == 5);
+            for (size_t i = 1; i <= 5; ++i) { require(c->entries[i].enabled && c->entries[i].valid && c->entries[i].resident); }
+            for (size_t i = 6; i < slots; ++i) { require(!c->entries[i].enabled && !c->entries[i].resident && c->entries[i].was_released); }
+            require(!c->entries[0].enabled);
+            // the coldest victim took the highest slot's expert (17), the next the one below it (16)
+            require(c->entries[2].id == 17 && filled(2, 7) && c->entries[2].last_touch == 107);
+            require(c->entries[4].id == 16 && filled(4, 6) && c->entries[4].last_touch == 106);
+            require(c->entries[1].id == 11 && filled(1, 1) && c->entries[3].id == 13 && c->entries[5].id == 15);
+            require(c->stats.evictions == 2 && c->stats.valid_bytes == 5 * stride && c->stats.committed_bytes == 5 * stride &&
+                    c->stats.enabled_bytes == 5 * stride && c->stats.released_bytes == 2 * stride);
+        }
+        {
+            // a victim that is the highest slot goes itself; a busy highest slot leaves its victim where it is
+            auto c = fresh(true);
+            c->entries[7].last_touch = 1; c->entries[3].last_touch = 2; c->entries[6].protected_now = true;
+            require(c->shrink_to(5, false, "test", false) == 5);
+            require(!c->entries[7].enabled && !c->entries[3].enabled && c->entries[6].enabled && c->entries[6].id == 16);
+            require(c->stats.evictions == 2 && c->stats.valid_bytes == 5 * stride);
+        }
+        {
+            // an empty highest slot goes instead of an empty victim; a victim whose pages are not committed stays a hole
+            // under a highest slot that holds an expert (a shrink commits nothing)
+            auto c = fresh(true);
+            c->entries[7].valid = false; c->entries[2].valid = false; c->stats.valid_bytes -= 2 * stride;
+            c->entries[2].last_touch = 1; c->entries[7].last_touch = 2;
+            require(c->shrink_to(6, false, "test", false) == 6); // one: empty 2 is the coldest, empty 7 goes for it
+            require(c->entries[2].enabled && !c->entries[2].valid && !c->entries[7].enabled && c->stats.evictions == 0);
+            ssd::platform::arena_discard(arena + 2 * stride, stride);
+            c->entries[2].resident = false; c->stats.committed_bytes -= stride;
+            require(c->shrink_to(5, false, "test", false) == 5); // empty 2 not committed: it goes, under expert 16
+            require(!c->entries[2].enabled && c->entries[6].enabled && c->entries[6].id == 16);
+        }
+        {
+            // without a device the victims go where they are, as before
+            auto c = fresh(false);
+            c->entries[2].last_touch = 1; c->entries[4].last_touch = 2;
+            require(c->shrink_to(5, false, "test", true) == 5);
+            require(!c->entries[2].enabled && !c->entries[4].enabled && c->entries[7].enabled && c->entries[7].id == 17 &&
+                    filled(7, 7) && c->stats.evictions == 2);
+        }
+        {
+            // a guard's shrink: what a busy layer could not give comes from the others' coldest idle slots, each given
+            // back as its layer's highest
+            auto c = fresh(true);
+            c->layers[0].count = 4;
+            sink_cache::layer second; second.id = 2; second.begin = 4; second.count = 4; c->layers.push_back(second);
+            c->entries[4].enabled = c->entries[4].valid = false; c->entries[4].id = -1; // layer 2's stand-in
+            ssd::platform::arena_discard(arena + 4 * stride, stride); c->entries[4].resident = false;
+            c->stats.enabled_bytes = c->stats.committed_bytes = c->stats.valid_bytes = 6 * stride;
+            for (size_t i = 5; i < 8; ++i) { c->entries[i].layer_index = 1; }
+            for (size_t i = 1; i < 4; ++i) { c->entries[i].leases = 1; } // layer 1 busy
+            c->entries[5].last_touch = 1; c->entries[6].last_touch = 2;
+            require(c->shrink_to(4, true, "test", false) == 4);
+            require(c->entries[5].enabled && !c->entries[6].enabled && !c->entries[7].enabled && c->entries[5].id == 17 &&
+                    filled(5, 7) && c->stats.evictions == 2);
+            for (size_t i = 1; i < 4; ++i) { c->entries[i].leases = 0; }
+        }
+        ssd::platform::arena_release(arena, slots * stride);
+    }
     ssd::platform::close_fd(fd); test_resources::remove_file(path); std::printf("CACHE_LEASE_PASS assertions=%d payload_allocated=0\n",checks); return 0;
 } catch (const std::exception & e) { std::fprintf(stderr,"CACHE_LEASE_FAIL: %s\n",e.what()); return 1; } }

@@ -5445,10 +5445,10 @@ extern "C" bool ssd_cpu_sink_arena_layer(struct ssd_cpu_sink * sink, int32_t lay
         // the layer's stand-in, its first slot (never enabled: its pages read zero), then its slots from the next,
         // while each is enabled: what the device can read in place. Metal wires a mapped range's every page on its
         // first use (zero-filling the ones never touched), so the range stops at the enabled slots, which the cache's
-        // budget counts. A slot enabled later lies past the import: the import stays valid for what it covers (a route
-        // into the new slot is computed on the CPU), and the runtime imports the layer again for its longer range.
-        // Only a discard, which maps fresh pages over a slot, leaves the device reading old pages: the layer's
-        // generation changes first (host_unlock).
+        // budget counts, and the cache keeps them one range when it gives some back (shrink_to). A slot enabled later
+        // lies past the import: the import stays valid for what it covers (a route into the new slot is computed on the
+        // CPU), and the runtime imports the layer again for its longer range. Only a discard, which maps fresh pages
+        // over a slot, leaves the device reading old pages: the layer's generation changes first (host_unlock).
         const size_t first = c.device_spare && l.count ? 1 : 0;
         if (first && (c.entries[l.begin].enabled || c.entries[l.begin].resident || c.entries[l.begin].was_released)) {
             return false;
