@@ -5265,8 +5265,10 @@ extern "C" bool ssd_cpu_sink_arena_layer(struct ssd_cpu_sink * sink, int32_t lay
         if (first && (c.entries[l.begin].enabled || c.entries[l.begin].resident || c.entries[l.begin].was_released)) {
             return false;
         }
+        // (an enabled slot not resident yet is committed by its first admission; the device's mapping may touch its
+        // pages first, as zero pages)
         size_t n = 0;
-        while (first + n < l.count && c.entries[l.begin + first + n].enabled && c.entries[l.begin + first + n].resident) { ++n; }
+        while (first + n < l.count && c.entries[l.begin + first + n].enabled) { ++n; }
         if (!n) { return false; }
         *base = c.arena + l.begin * c.stride;
         *bytes = uint64_t(first + n) * c.stride;
