@@ -1074,11 +1074,13 @@ struct expert_cache {
         if (room_sized()) {
             size_t left = n;
             for (const auto & l : layers) {
+                // after the layer's stand-in for a device, which is never enabled (device_spare)
+                const size_t s0 = std::min(device_spare, l.count);
                 size_t k = 0;
-                while (k < l.count && entries[l.begin + k].enabled) { ++k; }
+                while (s0 + k < l.count && entries[l.begin + s0 + k].enabled) { ++k; }
                 k = std::min(k, left);
                 left -= k;
-                if (k) { runs.emplace_back(l.begin, k); }
+                if (k) { runs.emplace_back(l.begin + s0, k); }
             }
             n -= left;
         } else if (n) {
