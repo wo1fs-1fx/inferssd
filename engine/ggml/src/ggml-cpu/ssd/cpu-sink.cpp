@@ -870,6 +870,143 @@ struct ssd_cpu_sink {
         uint64_t registered = 0, released = 0, failures = 0;
         double register_us = 0, release_us = 0;
     } slot_imports;
+
+    // ---- A device that reads the RAM cache's arena in place (ssd_cpu_sink_resolve_rows) ----
+    // Changes before any slot's pages are discarded and before the arena goes (host_unlock): an import of the arena
+    // made at another generation may hold pages the arena no longer has.
+    std::atomic<uint64_t> arena_generation{1};
+    struct device_counters {
+        uint64_t layers = 0, routes = 0, cpu_layers = 0, stale = 0, outside = 0, unsupported = 0, admissions = 0,
+            prefetch_waits = 0;
+        double wait_us = 0;
+    } device_stats;
+    // Whether the device can compute every request of this run from the arena: a hit or an admission (a direct read
+    // into its slot) whose roles' payloads lie inside the device's range at its unit, for an activation the device
+    // path has (SwiGLU, no per-expert norm), with the import made at the arena's current generation.
+    bool device_takes(int index, const ssd_cpu_sink_device & device, const ssd_cpu_sink_activation & a) {
+        if (!device.base || !device.bytes || !device.offsets || !device.weights || !device.align) { return false; }
+        if (device.generation != arena_generation.load()) { ++device_stats.stale; return false; }
+        if (a.post_exp_norm || a.kind != SSD_CPU_SINK_ACTIVATION_SWIGLU) { ++device_stats.unsupported; return false; }
+        const ssd_expert_format & f = layout.formats[layout.layers[index].format];
+        for (const auto & r : requests) {
+            const int entry = r.cache_hit >= 0 ? r.cache_hit : r.cache_admit;
+            if (entry < 0 || r.vram_slot >= 0) { ++device_stats.outside; return false; }
+            for (int role = 0; role < 3; ++role) {
+                const char * at = cache.data(entry, role) + r.role[role].data_offset;
+                if (at < device.base || uint64_t(at - device.base) + f.role[role].bytes > device.bytes ||
+                        uint64_t(at - device.base) % device.align) {
+                    ++device_stats.outside;
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    // For a run the CPU computed (device_takes refused it): roles the device can read at zero weight, an expert's own
+    // (finite whatever it is): a request's inside the range, else any valid entry of the layer's inside it. False: none.
+    bool device_dummy(int index, const ssd_cpu_sink_device & device, int32_t out[3]) {
+        if (!device.base || !device.bytes || !device.align || device.generation != arena_generation.load()) { return false; }
+        const ssd_expert_format & f = layout.formats[layout.layers[index].format];
+        auto inside = [&](int entry, const uint64_t data_offset[3]) {
+            for (int role = 0; role < 3; ++role) {
+                const char * at = cache.data(entry, role) + data_offset[role];
+                if (at < device.base || uint64_t(at - device.base) + f.role[role].bytes > device.bytes ||
+                        uint64_t(at - device.base) % device.align) { return false; }
+            }
+            for (int role = 0; role < 3; ++role) {
+                out[role] = int32_t(uint64_t(cache.data(entry, role) + data_offset[role] - device.base) / device.align);
+            }
+            return true;
+        };
+        for (const auto & r : requests) {
+            const int entry = r.cache_hit >= 0 ? r.cache_hit : -1;
+            if (entry < 0) { continue; }
+            const uint64_t d[3] = { r.role[0].data_offset, r.role[1].data_offset, r.role[2].data_offset };
+            if (inside(entry, d)) { return true; }
+        }
+        const int32_t id = layout.layers[index].id;
+        for (const auto & l : cache.layers) {
+            if (l.id != id) { continue; }
+            for (size_t i = l.begin; i < l.begin + l.count; ++i) {
+                const auto & e = cache.entries[i];
+                if (!e.enabled || !e.resident || !e.valid || e.reserved) { continue; }
+                const uint64_t d[3] = { e.source[0].offset % SSD_EXPERT_READ_UNIT, e.source[1].offset % SSD_EXPERT_READ_UNIT,
+                    e.source[2].offset % SSD_EXPERT_READ_UNIT };
+                if (inside(int(i), d)) { return true; }
+            }
+        }
+        return false;
+    }
+    // The device's run: the hits' prefetches and the admissions' reads land, the admissions are published and kept
+    // from eviction (protected_now, until the layer's next prepare, after the device has read them), and each route's
+    // roles go out as offsets from the device's range, with its weight. output (the CPU's part) gets zeros.
+    void device_run(int nslots, int ntokens, const int32_t * ids, const float * weights, ssd_cpu_sink_device & device,
+            float * output) {
+        const auto wait_start = sink_clock::now();
+        {
+            std::unique_lock<std::mutex> lock(io_mutex);
+            if (prefetch_hits_pending()) { ++device_stats.prefetch_waits; }
+            io_poll_until(lock, [&] { return !prefetch_hits_pending() || prefetch_hit_failed() || !io_error.empty(); });
+            if (prefetch_hit_failed()) { throw std::runtime_error("CPU sink prefetch read of a used expert failed"); }
+        }
+        for (size_t ordinal = 0; ordinal < io_requests.size(); ++ordinal) {
+            const size_t i = io_requests[ordinal];
+            sink_slot & slot = slots[ordinal % slots.size()];
+            {
+                std::unique_lock<std::mutex> lock(io_mutex);
+                io_wait(lock, [&] {
+                    return (slot.request == i && slot.state == sink_slot::ready) || !io_error.empty();
+                });
+                if (!io_error.empty()) { throw std::runtime_error(io_error); }
+                if ((slot.ready_roles & 7u) != 7u) { throw std::runtime_error("CPU sink device read incomplete"); }
+            }
+            cache.admit(requests[i], current);
+            cache.entries[size_t(requests[i].cache_admit)].protected_now = true;
+            ++device_stats.admissions;
+            {
+                std::lock_guard<std::mutex> lock(io_mutex);
+                slot.state = sink_slot::empty;
+            }
+            io_cv.notify_all();
+        }
+        {
+            std::unique_lock<std::mutex> lock(io_mutex);
+            io_wait(lock, [&] { return io_done || !io_error.empty(); });
+            if (!io_error.empty()) { throw std::runtime_error(io_error); }
+        }
+        current.wait_io_us += elapsed_us(wait_start);
+        device_stats.wait_us += elapsed_us(wait_start);
+        // the routes, row-major as ids: each request's roles, from its entry
+        const size_t n = size_t(nslots) * size_t(ntokens);
+        int64_t fallback = -1; // a route whose roles a dropped route borrows, at zero weight
+        std::vector<int32_t> request_of(layout.experts, -1);
+        for (size_t i = 0; i < requests.size(); ++i) { request_of[size_t(requests[i].id)] = int32_t(i); }
+        for (size_t k = 0; k < n; ++k) {
+            const int32_t id = ids[k];
+            if (id < 0) { device.weights[k] = 0.0f; continue; }
+            const int32_t i = request_of[size_t(id)];
+            if (i < 0) { throw std::runtime_error("CPU sink device route without a request"); }
+            const auto & r = requests[size_t(i)];
+            const int entry = r.cache_hit >= 0 ? r.cache_hit : r.cache_admit;
+            for (int role = 0; role < 3; ++role) {
+                const char * at = cache.data(entry, role) + r.role[role].data_offset;
+                device.offsets[size_t(role) * n + k] = int32_t(uint64_t(at - device.base) / device.align);
+            }
+            device.weights[k] = weights[k];
+            if (fallback < 0) { fallback = int64_t(k); }
+        }
+        for (size_t k = 0; k < n; ++k) {
+            if (ids[k] >= 0) { continue; }
+            if (fallback < 0) { throw std::runtime_error("CPU sink device run without a routed expert"); }
+            for (int role = 0; role < 3; ++role) {
+                device.offsets[size_t(role) * n + k] = device.offsets[size_t(role) * n + size_t(fallback)];
+            }
+        }
+        std::fill(output, output + size_t(ntokens) * size_t(latent), 0.0f);
+        device.on_device = int32_t(n);
+        ++device_stats.layers;
+        device_stats.routes += n;
+    }
     // A diagnostic switch for A/B runs; on by default.
     const bool host_gpu_enabled = true;
     std::vector<uint8_t> staged_quant_hidden;
@@ -2362,6 +2499,7 @@ struct ssd_cpu_sink {
     // sink_cache::before_discard: unlock entries [first, first + count) before their pages go, and unregister the
     // ones registered for in-place reads (else the device would keep the old pages and read stale bytes).
     void host_unlock(size_t first, size_t count) {
+        arena_generation.fetch_add(1);
         host_lock.unlock(first, count, cache.arena, cache.stride);
         auto & imported = slot_imports.imported;
         for (size_t s = first; s < imported.size() && s - first < count; ++s) {
@@ -4789,7 +4927,7 @@ bool cache_prefill_room_configured(ssd_cpu_sink * sink, const settings::snapshot
 static bool sink_run_decode(
         struct ssd_cpu_sink * sink, int32_t layer, const float * input, const int32_t * ids, const float * weights,
         int nslots, int ntokens, const struct ssd_cpu_sink_activation * activation, float * output,
-        struct ssd_cpu_sink_stats * stats, char * error, size_t error_size) {
+        struct ssd_cpu_sink_stats * stats, char * error, size_t error_size, struct ssd_cpu_sink_device * device = nullptr) {
     sink_error(error, error_size, "");
     if (stats) { *stats = {}; }
     if (!sink) { sink_error(error, error_size, "null CPU sink"); return false; }
@@ -4836,6 +4974,33 @@ static bool sink_run_decode(
         if (ssdtl) { ggml_ssdtl_add(GGML_SSDTL_SINK, layer, 2, sink->vram.hits, int32_t(sink->requests.size()), 0); }
         sink->prefetch_keep_used_hits();
         sink->prefetch_count_used();
+        if (device) {
+            device->on_device = 0;
+            if (sink->device_takes(index, *device, *activation)) {
+                // The device computes the layer from the arena: its reads, the next layer's prefetch, then the routes.
+                sink->output = output;
+                sink->plan.start = sink_clock::now();
+                sink->io_begin_decode();
+                sink->prefetch_schedule(index, !sink->io_requests.empty());
+                if (ssdtl) { ggml_ssdtl_add(GGML_SSDTL_SINK, layer, 4, 0, 0, 0); }
+                sink->device_run(nslots, ntokens, ids, weights, *device, output);
+                if (ssdtl) { ggml_ssdtl_add(GGML_SSDTL_SINK, layer, 5, int32_t(sink->io_requests.size()), 0, 0); }
+                ssd::place::observe_read_rate(sink->learning, sink->current.read_bytes, sink->current.io_us);
+                const double lanes_us = elapsed_us(sink->plan.start);
+                sink->current.total_us = elapsed_us(start);
+                sink->current.read_completions = sink->ring.completed() - completed_before;
+                sink->current.pending_reads = sink->ring.pending();
+                sink->observe_decode_layer(lanes_us, sink->current.total_us);
+                sink->finish_observation();
+                if (stats) { *stats = sink->current; }
+                sink->print_observation(true);
+                const auto published = sink->publish_observation(true);
+                if (ssdtl) { ggml_ssdtl_add(GGML_SSDTL_SINK, layer, 8, 1, 0, 0); }
+                if (!published) { sink_error(error, error_size, published.error.c_str()); return false; }
+                return true;
+            }
+            ++sink->device_stats.cpu_layers;
+        }
         if (sink->timeline_active) {
             sink->timeline.resize(sink->requests.size());
             for (auto & t : sink->timeline) { t.workers.resize(2 * size_t(sink->threads)); }
@@ -5004,6 +5169,21 @@ static bool sink_run_decode(
         }
         if (sink->timeline_active) { sink->timeline_call[5] = ggml_time_us(); }
         if (ssdtl) { ggml_ssdtl_add(GGML_SSDTL_SINK, layer, 7, 0, 0, 0); }
+        if (device) {
+            // The CPU computed every route into output; the device gets them at zero weight, on an expert's roles
+            // inside its range (device_dummy), so that what it computes is finite and adds nothing.
+            int32_t dummy[3] = {};
+            if (device->spare[0] >= 0 && device->spare[1] >= 0 && device->spare[2] >= 0) {
+                for (int role = 0; role < 3; ++role) { dummy[role] = int32_t(uint64_t(device->spare[role]) / device->align); }
+            } else if (!sink->device_dummy(index, *device, dummy)) {
+                throw std::runtime_error("CPU sink device run: no expert inside the device's range to stand in");
+            }
+            const size_t n = size_t(nslots) * size_t(ntokens);
+            for (size_t k = 0; k < n; ++k) {
+                device->weights[k] = 0.0f;
+                for (int role = 0; role < 3; ++role) { device->offsets[size_t(role) * n + k] = dummy[role]; }
+            }
+        }
         sink->current.total_us = elapsed_us(start);
         sink->current.read_completions = sink->ring.completed() - completed_before;
         sink->current.pending_reads = sink->ring.pending();
@@ -5042,6 +5222,55 @@ extern "C" bool ssd_cpu_sink_run_activation(
         int nslots, const struct ssd_cpu_sink_activation * activation, float * output,
         struct ssd_cpu_sink_stats * stats, char * error, size_t error_size) {
     return sink_run_decode(sink, layer, input, ids, weights, nslots, 1, activation, output, stats, error, error_size);
+}
+
+extern "C" bool ssd_cpu_sink_resolve_rows(
+        struct ssd_cpu_sink * sink, int32_t layer, const float * input, const int32_t * ids, const float * weights,
+        int nslots, int ntokens, const struct ssd_cpu_sink_activation * activation, struct ssd_cpu_sink_device * device,
+        float * output, struct ssd_cpu_sink_stats * stats, char * error, size_t error_size) {
+    if (!device) { sink_error(error, error_size, "CPU sink resolve without a device"); return false; }
+    return sink_run_decode(sink, layer, input, ids, weights, nslots, ntokens, activation, output, stats, error, error_size,
+        device);
+}
+
+extern "C" bool ssd_cpu_sink_arena_layer(struct ssd_cpu_sink * sink, int32_t layer, const char ** base, uint64_t * bytes,
+        uint64_t * generation, int64_t spare[3]) {
+    if (!sink || !base || !bytes || !generation || !spare) { return false; }
+    std::lock_guard<sink_run_mutex> serial(sink->run_mutex);
+    const auto & c = sink->cache;
+    *base = nullptr; *bytes = 0; *generation = sink->arena_generation.load();
+    spare[0] = spare[1] = spare[2] = -1;
+    if (!c.arena || !c.stride) { return false; }
+    const int index = sink->index_of(layer);
+    if (index < 0) { return false; }
+    for (const auto & l : c.layers) {
+        if (l.id != layer) { continue; }
+        // the layer's slots from its first, while each is enabled and resident: what the device can read in place
+        size_t n = 0;
+        while (n < l.count && c.entries[l.begin + n].enabled && c.entries[l.begin + n].resident) { ++n; }
+        if (!n) { return false; }
+        *base = c.arena + l.begin * c.stride;
+        *bytes = uint64_t(n) * c.stride;
+        // the next slot, if the layer has it and nothing has used it: address space only, its pages zero
+        if (n < l.count && !c.entries[l.begin + n].enabled && !c.entries[l.begin + n].resident &&
+                !c.entries[l.begin + n].was_released) {
+            uint64_t role_at = uint64_t(n) * c.stride;
+            for (int role = 0; role < 3; ++role) { spare[role] = int64_t(role_at); role_at += c.role_bytes[role]; }
+            *bytes += c.stride;
+        }
+        return true;
+    }
+    return false;
+}
+
+extern "C" void ssd_cpu_sink_device_report(struct ssd_cpu_sink * sink) {
+    if (!sink) { return; }
+    const auto & d = sink->device_stats;
+    std::fprintf(stderr, "[ssd_device_run] layers=%llu routes=%llu cpu_layers=%llu stale=%llu outside=%llu unsupported=%llu "
+        "admissions=%llu prefetch_waits=%llu wait_ms=%.1f generation=%llu\n", (unsigned long long) d.layers,
+        (unsigned long long) d.routes, (unsigned long long) d.cpu_layers, (unsigned long long) d.stale,
+        (unsigned long long) d.outside, (unsigned long long) d.unsupported, (unsigned long long) d.admissions,
+        (unsigned long long) d.prefetch_waits, d.wait_us / 1e3, (unsigned long long) sink->arena_generation.load());
 }
 
 extern "C" bool ssd_cpu_sink_run_rows(

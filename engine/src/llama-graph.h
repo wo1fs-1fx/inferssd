@@ -22,6 +22,7 @@ struct ggml_tensor;
 struct llama_cparams;
 struct llama_layer;
 struct llama_ssd_cpu_sink_node;
+struct llama_ssd_metal_resolve_node;
 struct llama_ssd_executor_group;
 
 struct llama_memory_context_i;
@@ -702,6 +703,10 @@ struct llm_graph_params {
     // an MTP draft step's hidden states (LLM_GRAPH_TYPE_DECODER_MTP)
     const std::vector<float> * mtp_h = nullptr;
 
+    // the GPU's imports of the RAM cache when the graph was built (SSDTEST_METAL_EXPERTS): a graph is not reused
+    // across a change of them
+    uint64_t ssd_metal_imports = 0;
+
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
@@ -762,6 +767,7 @@ struct llm_graph_params {
             cpu_sink_prefill == other.cpu_sink_prefill &&
             cpu_sink_prefill_hint == other.cpu_sink_prefill_hint &&
             cpu_sink_runtime == other.cpu_sink_runtime &&
+            ssd_metal_imports == other.ssd_metal_imports &&
             cparams.embeddings  == other.cparams.embeddings  &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
@@ -828,6 +834,7 @@ public:
     std::vector<llm_graph_input_ptr> inputs;
 
     std::vector<std::unique_ptr<llama_ssd_cpu_sink_node>> cpu_sink_nodes;
+    std::vector<std::unique_ptr<llama_ssd_metal_resolve_node>> metal_resolve_nodes;
 
     ggml_context_ptr ctx_compute;
 

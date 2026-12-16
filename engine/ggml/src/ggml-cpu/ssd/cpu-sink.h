@@ -190,6 +190,37 @@ GGML_BACKEND_API bool ssd_cpu_sink_run_activation(
 // prefetch of an expert any row selects is the run's, as for one row. Requires the ordered nonblocking scheduler
 // (READY_FIRST and NONBLOCKING_DOWN_SCHED, as production runs), and computes on the CPU every expert the tier does
 // not hold.
+// A device that reads host memory in place (Metal on Apple silicon) computes a decode run's routed experts from the
+// RAM cache's arena, where they are: each routed layer's slots from its first, while enabled and resident, one range
+// (ssd_cpu_sink_arena_layer gives it, and the generation it is valid at: the generation changes before any of the
+// arena's pages are discarded and before the arena goes, so an import made at another one may hold old pages). The
+// range takes one slot more where the layer has one past it, which no expert has used: its roles are zero bytes, the
+// device's stand-in (spare, bytes from base; -1 without one).
+GGML_BACKEND_API bool ssd_cpu_sink_arena_layer(struct ssd_cpu_sink * sink, int32_t layer, const char ** base,
+        uint64_t * bytes, uint64_t * generation, int64_t spare[3]);
+struct ssd_cpu_sink_device {
+    const char * base;     // the device's range: what it imported of ssd_cpu_sink_arena_layer
+    uint64_t bytes;
+    uint64_t generation;   // the generation it imported at
+    uint32_t align;        // the offsets' unit (32: every payload starts at a multiple of it)
+    int64_t spare[3];      // the stand-in's roles, bytes from base, or -1
+    int32_t * offsets;     // out: [3][ntokens * nslots], role-major (up, gate, down): each route's payload, from base / align
+    float * weights;       // out: [ntokens * nslots] each route's weight on the device (0: a dropped route, or the CPU's)
+    int32_t on_device;     // out: the routes the device computes (0: the CPU computed the run into output)
+};
+// ssd_cpu_sink_run_rows for such a device: each expert the run selects is found in the RAM cache or read into its slot
+// (an admission) and published there, and offsets and weights give the device every route; output gets zeros. A run
+// the device cannot take whole (a read into the ring, a slot outside the range, an import at another generation, an
+// activation the device path has not: SwiGLU without a per-expert norm only) is computed here into output, as
+// run_rows computes it, and the device gets its routes at zero weight on the stand-in (or on an expert in the range).
+GGML_BACKEND_API bool ssd_cpu_sink_resolve_rows(
+        struct ssd_cpu_sink * sink, int32_t layer, const float * input,
+        const int32_t * ids, const float * weights, int nslots, int ntokens,
+        const struct ssd_cpu_sink_activation * activation, struct ssd_cpu_sink_device * device, float * output,
+        struct ssd_cpu_sink_stats * stats, char * error, size_t error_size);
+// The device runs so far, to stderr.
+GGML_BACKEND_API void ssd_cpu_sink_device_report(struct ssd_cpu_sink * sink);
+
 GGML_BACKEND_API bool ssd_cpu_sink_run_rows(
         struct ssd_cpu_sink * sink, int32_t layer, const float * input,
         const int32_t * ids, const float * weights, int nslots, int ntokens,

@@ -75,6 +75,9 @@ struct llama_ssd_cpu_sink_runtime {
     decltype(&ssd_cpu_sink_prefetch_hint) prefetch_hint = nullptr; // optional
     decltype(&ssd_cpu_sink_run_rows) run_rows = nullptr;
     decltype(&ssd_cpu_sink_prefill_hint) prefill_hint = nullptr;
+    decltype(&ssd_cpu_sink_resolve_rows) resolve_rows = nullptr;
+    decltype(&ssd_cpu_sink_arena_layer) arena_layer = nullptr;
+    decltype(&ssd_cpu_sink_device_report) device_report = nullptr;
     bool sequence_known = false;
     llama_seq_id sequence = 0;
     bool cache_decode_active = false;
@@ -112,6 +115,7 @@ struct llama_ssd_cpu_sink_runtime {
                 " fallback_count=%" PRIu64 "\n",
                 calls, read_requests, read_bytes, total_us, read_errors, fallback_count);
             print_cache_stats("before_destroy", cache_decode_active, 0);
+            if (device_report) { device_report(sink); }
             destroy(sink);
         }
     }
@@ -161,6 +165,9 @@ struct llama_ssd_cpu_sink_runtime {
         prefetch_hint = cpu_api->prefetch_hint;
         run_rows = cpu_api->run_rows;
         prefill_hint = cpu_api->prefill_hint;
+        resolve_rows = cpu_api->resolve_rows;
+        arena_layer = cpu_api->arena_layer;
+        device_report = cpu_api->device_report;
         constexpr int ring_experts = 8;
         char error[512] = {};
         sink = create(&settings, &services, layout.abi(), error, sizeof(error));
@@ -349,12 +356,204 @@ struct llama_ssd_cpu_sink_runtime {
     }
 };
 
+// ---- Routed experts on a GPU that reads the RAM cache's arena in place (a local test build) -----------------------
+// SSDTEST_METAL_EXPERTS=1: a decode ubatch's routed layer goes to the sink as a resolver (ssd_cpu_sink_resolve_rows),
+// which finds each expert in the arena, or reads it into its slot there, and gives the GPU their payloads as offsets;
+// the GPU computes them with MUL_MAT_ID over the layer's import of the arena, viewed as [columns, rows, bytes / 32]
+// with a third stride of 32 bytes, so that an id is an offset / 32. A layer the sink cannot give the GPU whole comes
+// back computed (cpu_part) with its routes at zero weight.
+inline bool llama_ssd_metal_experts_wanted() {
+    static const bool on = [] {
+        const char * v = std::getenv("SSDTEST_METAL_EXPERTS");
+        return v && std::atoi(v) > 0;
+    }();
+    return on;
+}
+
+struct llama_ssd_metal_layer {
+    const char * base = nullptr;   // the import: the layer's slots in the arena (ssd_cpu_sink_arena_layer)
+    uint64_t bytes = 0, generation = 0;
+    int64_t spare[3] = { -1, -1, -1 };
+    ggml_backend_buffer_t buffer = nullptr;
+    ggml_tensor * view[3] = {};       // up, gate, down: the arena as [columns, rows, bytes / 32]
+    ggml_tensor * weights = nullptr;  // F32 [1, nslots, max_rows]: each route's weight on the GPU (the resolver's)
+    ggml_tensor * cpu_part = nullptr; // F32 [latent, max_rows]: what the CPU computed (zeros when the GPU has all)
+};
+
+struct llama_ssd_metal_resolve_node {
+    llama_ssd_cpu_sink_runtime * runtime = nullptr;
+    llama_ssd_metal_layer * state = nullptr;
+    int layer = -1;
+    ssd_cpu_sink_activation activation = {};
+};
+
+struct llama_ssd_metal_experts {
+    static constexpr int max_rows = 8;       // a decode ubatch: a token and the draft rows it verifies
+    static constexpr uint32_t align = 32;    // every payload starts at a multiple of it (GGUF alignment)
+    ggml_backend_dev_t dev = nullptr;
+    ggml_backend_buffer_t (*map)(ggml_backend_dev_t, void *, size_t, size_t) = nullptr;
+    std::vector<ggml_context *> contexts;    // the views and the persistent tensors (no data of their own)
+    ggml_context * ctx = nullptr;
+    size_t ctx_left = 0;
+    void * io_memory = nullptr;              // the persistent tensors' host memory, mapped for the GPU
+    size_t io_bytes = 0, io_used = 0;
+    ggml_backend_buffer_t io_buffer = nullptr;
+    std::vector<std::unique_ptr<llama_ssd_metal_layer>> layers; // by model layer
+    std::vector<std::unique_ptr<llama_ssd_metal_resolve_node>> nodes;
+    uint64_t imports = 0;                    // changes with every import: a graph built before it is not reused
+    uint64_t generation = 0;                 // the sink's, at the last refresh
+    bool failed = false;
+
+    ~llama_ssd_metal_experts() {
+        for (auto & l : layers) { if (l && l->buffer) { ggml_backend_buffer_free(l->buffer); } }
+        if (io_buffer) { ggml_backend_buffer_free(io_buffer); }
+        if (io_memory) { std::free(io_memory); }
+        for (auto * c : contexts) { ggml_free(c); }
+    }
+
+    bool init() {
+        if (dev || failed) { return dev != nullptr; }
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            auto * d = ggml_backend_dev_get(i);
+            const auto type = ggml_backend_dev_type(d);
+            if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) { dev = d; break; }
+        }
+        if (dev) {
+            auto * reg = ggml_backend_dev_backend_reg(dev);
+            map = reinterpret_cast<ggml_backend_buffer_t (*)(ggml_backend_dev_t, void *, size_t, size_t)>(
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_ssd_dev_buffer_from_host_ptr"));
+        }
+        if (!dev || !map) {
+            std::fprintf(stderr, "[ssd_metal_experts] no GPU that maps host memory; the experts stay on the CPU\n");
+            dev = nullptr; failed = true;
+            return false;
+        }
+        // the persistent tensors of every layer: a route's weight a slot a row, and the CPU's part, a latent a row
+        io_bytes = size_t(1) << 23;
+        io_memory = nullptr;
+        if (posix_memalign(&io_memory, 16384, io_bytes) != 0) { io_memory = nullptr; }
+        if (io_memory) { std::memset(io_memory, 0, io_bytes); }
+        io_buffer = io_memory ? ggml_backend_dev_buffer_from_host_ptr(dev, io_memory, io_bytes, io_bytes) : nullptr;
+        if (!io_buffer) {
+            std::fprintf(stderr, "[ssd_metal_experts] the GPU cannot map its host buffers; the experts stay on the CPU\n");
+            dev = nullptr; failed = true;
+            return false;
+        }
+        std::fprintf(stderr, "[ssd_metal_experts] on: %s reads the RAM cache in place (decode ubatches up to %d rows)\n",
+            ggml_backend_dev_name(dev), max_rows);
+        return true;
+    }
+
+    ggml_tensor * new_tensor(ggml_type type, int64_t ne0, int64_t ne1, int64_t ne2) {
+        if (!ctx || !ctx_left) {
+            ggml_init_params params = { ggml_tensor_overhead() * 256, nullptr, true };
+            ctx = ggml_init(params);
+            contexts.push_back(ctx);
+            ctx_left = 256;
+        }
+        --ctx_left;
+        return ggml_new_tensor_3d(ctx, type, ne0, ne1, ne2);
+    }
+
+    // The sink's arena changed under an import (pages discarded, slots enabled, the arena remapped): every import
+    // goes, and the next graph imports again. Between graphs only (the GPU has finished the last one).
+    uint64_t refresh(llama_ssd_cpu_sink_runtime & runtime) {
+        if (!dev || !runtime.sink || !runtime.arena_layer) { return imports; }
+        const char * base = nullptr; uint64_t bytes = 0, now = 0; int64_t spare[3];
+        const int32_t any = runtime.layout.abi()->layers[0].id;
+        runtime.arena_layer(runtime.sink, any, &base, &bytes, &now, spare);
+        if (now != generation) {
+            generation = now;
+            bool dropped = false;
+            for (auto & l : layers) {
+                if (l && l->buffer) { ggml_backend_buffer_free(l->buffer); l->buffer = nullptr; dropped = true; }
+                if (l) { for (auto & v : l->view) { v = nullptr; } }
+            }
+            if (dropped) { ++imports; }
+        }
+        return imports;
+    }
+
+    // Layer `id`'s import and its tensors, made when missing; nullptr when the arena has no range for it.
+    llama_ssd_metal_layer * layer(llama_ssd_cpu_sink_runtime & runtime, int32_t id, int nslots) {
+        if (!init() || !runtime.sink || !runtime.arena_layer) { return nullptr; }
+        if (size_t(id) >= layers.size()) { layers.resize(size_t(id) + 1); }
+        auto & slot = layers[size_t(id)];
+        if (!slot) { slot = std::make_unique<llama_ssd_metal_layer>(); }
+        llama_ssd_metal_layer & l = *slot;
+        const ssd_expert_layout & layout = *runtime.layout.abi();
+        const int index = ssd::store::expert_layer_index(layout, id);
+        if (index < 0) { return nullptr; }
+        const ssd_expert_format & f = layout.formats[layout.layers[index].format];
+        if (!l.weights) {
+            const size_t w_bytes = GGML_PAD(sizeof(float) * size_t(nslots) * max_rows, 256);
+            const size_t c_bytes = GGML_PAD(sizeof(float) * size_t(layout.latent) * max_rows, 256);
+            if (io_used + w_bytes + c_bytes > io_bytes) { return nullptr; }
+            l.weights = new_tensor(GGML_TYPE_F32, 1, nslots, max_rows);
+            l.cpu_part = new_tensor(GGML_TYPE_F32, layout.latent, max_rows, 1);
+            char * io_base = static_cast<char *>(ggml_backend_buffer_get_base(io_buffer));
+            if (ggml_backend_tensor_alloc(io_buffer, l.weights, io_base + io_used) != GGML_STATUS_SUCCESS ||
+                    ggml_backend_tensor_alloc(io_buffer, l.cpu_part, io_base + io_used + w_bytes) != GGML_STATUS_SUCCESS) {
+                return nullptr;
+            }
+            io_used += w_bytes + c_bytes;
+        }
+        if (!l.buffer) {
+            const char * base = nullptr; uint64_t bytes = 0, gen = 0; int64_t spare[3];
+            if (!runtime.arena_layer(runtime.sink, id, &base, &bytes, &gen, spare)) { return nullptr; }
+            uint64_t largest = 0;
+            for (int r = 0; r < 3; ++r) { largest = std::max<uint64_t>(largest, f.role[r].bytes); }
+            if (bytes < largest || (uintptr_t(base) % 16384) || (bytes % 16384)) { return nullptr; }
+            ggml_backend_buffer_t buffer = map(dev, const_cast<char *>(base), size_t(bytes), size_t(bytes));
+            if (!buffer) {
+                std::fprintf(stderr, "[ssd_metal_experts] layer %d: the GPU cannot map its %.1f MiB of slots\n", id,
+                    bytes / 1048576.0);
+                return nullptr;
+            }
+            ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            char * buf_base = static_cast<char *>(ggml_backend_buffer_get_base(buffer));
+            for (int r = 0; r < 3; ++r) {
+                const ggml_type type = ggml_type(f.role[r].type);
+                const int64_t columns = f.role[r].columns, rows = f.role[r].rows;
+                const int64_t span = int64_t((bytes - f.role[r].bytes) / align) + 1;
+                ggml_tensor * v = new_tensor(type, columns, rows, span);
+                v->nb[2] = align;
+                v->nb[3] = uint64_t(align) * uint64_t(span);
+                if (ggml_backend_tensor_alloc(buffer, v, buf_base) != GGML_STATUS_SUCCESS) {
+                    ggml_backend_buffer_free(buffer);
+                    return nullptr;
+                }
+                l.view[r] = v;
+            }
+            l.base = base; l.bytes = bytes; l.generation = gen; l.buffer = buffer;
+            for (int r = 0; r < 3; ++r) { l.spare[r] = spare[r]; }
+            ++imports;
+        }
+        return &l;
+    }
+};
+
 // Each executor owns the expert layout and caches for the layers placed on its device.
 // Host allocations are admitted once, through the shared process arbiter.
 struct llama_ssd_executor_group {
     using routed_layer = ssd::store::expert_layout::routed_layer;
     std::vector<std::unique_ptr<llama_ssd_cpu_sink_runtime>> executors;
     std::vector<llama_ssd_cpu_sink_runtime *> by_layer;
+    // the decode experts on a GPU that reads the arena in place (SSDTEST_METAL_EXPERTS=1); one executor only
+    std::unique_ptr<llama_ssd_metal_experts> metal;
+
+    llama_ssd_metal_experts * metal_experts() {
+        if (!llama_ssd_metal_experts_wanted() || executors.size() != 1) { return nullptr; }
+        if (!metal) { metal = std::make_unique<llama_ssd_metal_experts>(); }
+        return metal->failed ? nullptr : metal.get();
+    }
+    // Before a graph is built or reused: the imports, at the sink's current generation (0 without the GPU path).
+    uint64_t metal_refresh() {
+        auto * m = metal_experts();
+        if (!m || executors.empty()) { return 0; }
+        std::lock_guard<std::mutex> lock(primary().mutex);
+        return m->refresh(primary());
+    }
 
     void add(uint64_t epoch, const std::vector<routed_layer> & routed, const ssd::settings::snapshot & settings,
             const ssd::runtime_services & services, const ssd::store::source_view & sources) {
@@ -653,4 +852,70 @@ inline void llama_ssd_cpu_sink_compute(ggml_tensor * dst, int ith, int nth, void
             stats.read_errors, stats.fallback_count);
     }
 }
+
+inline void llama_ssd_metal_resolve_compute(ggml_tensor * dst, int ith, int nth, void * userdata) {
+    GGML_ASSERT(ith >= 0 && ith < nth);
+    auto & node = *static_cast<llama_ssd_metal_resolve_node *>(userdata);
+    auto & runtime = *node.runtime;
+    GGML_ASSERT(runtime.sink && runtime.cpu_api && runtime.resolve_rows);
+    if (ith != 0) {
+        runtime.cpu_api->call_join(runtime.sink, ith, nth);
+        return;
+    }
+    const llama_ssd_cpu_sink_call call(runtime, nth);
+    std::lock_guard<std::mutex> lock(runtime.mutex);
+    const int64_t latent = runtime.layout.abi()->latent;
+    const ggml_tensor * input = dst->src[0];
+    const ggml_tensor * ids = dst->src[1];
+    const ggml_tensor * weights = dst->src[2];
+    GGML_ASSERT(input->type == GGML_TYPE_F32 && ggml_is_contiguous(input));
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids));
+    GGML_ASSERT(weights->type == GGML_TYPE_F32 && ggml_is_contiguous(weights));
+    GGML_ASSERT(dst->type == GGML_TYPE_I32 && ggml_is_contiguous(dst));
+    const int nslots = static_cast<int>(dst->ne[0]);
+    const int ntokens = static_cast<int>(dst->ne[1]);
+    GGML_ASSERT(ntokens >= 1 && ntokens <= llama_ssd_metal_experts::max_rows);
+    GGML_ASSERT(ggml_nelements(ids) == int64_t(nslots) * ntokens && ggml_nelements(weights) == ggml_nelements(ids));
+    GGML_ASSERT(ggml_nelements(input) == latent * ntokens);
+    // the next layer's predicted experts, every row's likeliest first, for the sink's prefetch (as the CPU node does)
+    if (const ggml_tensor * hint = dst->src[3]; hint && runtime.prefetch_hint) {
+        GGML_ASSERT(hint->type == GGML_TYPE_I32 && ggml_is_contiguous(hint) && ggml_nelements(hint) % ntokens == 0);
+        const auto * predicted = static_cast<const int32_t *>(hint->data);
+        const int per_row = static_cast<int>(ggml_nelements(hint) / ntokens);
+        int32_t merged[64];
+        int n = 0;
+        for (int rank = 0; rank < per_row && n < 64; ++rank) {
+            for (int r = 0; r < ntokens && n < 64; ++r) {
+                const int32_t expert = predicted[size_t(r) * per_row + rank];
+                if (std::find(merged, merged + n, expert) == merged + n) { merged[n++] = expert; }
+            }
+        }
+        runtime.prefetch_hint(runtime.sink, node.layer + 1, merged, n);
+    }
+    llama_ssd_metal_layer & l = *node.state;
+    ssd_cpu_sink_device device = {};
+    device.base = l.base;
+    device.bytes = l.bytes;
+    device.generation = l.generation;
+    device.align = llama_ssd_metal_experts::align;
+    for (int r = 0; r < 3; ++r) { device.spare[r] = l.spare[r]; }
+    device.offsets = static_cast<int32_t *>(dst->data);
+    device.weights = static_cast<float *>(l.weights->data);
+    ssd_cpu_sink_stats stats = {};
+    char error[512] = {};
+    const bool ok = runtime.resolve_rows(runtime.sink, node.layer, static_cast<const float *>(input->data),
+        static_cast<const int32_t *>(ids->data), static_cast<const float *>(weights->data), nslots, ntokens,
+        &node.activation, &device, static_cast<float *>(l.cpu_part->data), &stats, error, sizeof(error));
+    if (!ok) {
+        GGML_ABORT("CPU sink layer=%d failed to resolve for the GPU: %s read_errors=%" PRIu64 "; output discarded",
+            node.layer, error, stats.read_errors);
+    }
+    runtime.calls++;
+    runtime.read_requests += stats.read_requests;
+    runtime.read_bytes += stats.read_bytes;
+    runtime.read_errors += stats.read_errors;
+    runtime.fallback_count += stats.fallback_count;
+    runtime.total_us += stats.total_us;
+}
+
 

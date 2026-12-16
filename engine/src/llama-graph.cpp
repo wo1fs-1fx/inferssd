@@ -1122,6 +1122,7 @@ llm_graph_result::~llm_graph_result() = default;
 
 void llm_graph_result::reset() {
     cpu_sink_nodes.clear();
+    metal_resolve_nodes.clear();
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
     t_logits      = nullptr;
@@ -2085,6 +2086,70 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 llama_ssd::describe_refusal(adapted.refusal));
         }
         const auto & execution = adapted.execution;
+
+        // A decode ubatch's experts on a GPU that reads the RAM cache in place (SSDTEST_METAL_EXPERTS=1): the sink
+        // resolves where each lies in the arena (ffn_moe_resolve, CPU), the GPU computes them by MUL_MAT_ID over the
+        // layer's import of it, with each route's weight and the CPU's part from the resolver.
+        if (cpu_sink_decode && !cpu_sink_prefill && cpu_sink_runtime && n_tokens <= llama_ssd_metal_experts::max_rows &&
+                execution.activation == llama_ssd::expert_activation::swiglu && !execution.post_norm &&
+                !weight_before_ffn) {
+            llama_ssd_metal_experts * metal = cpu_sink_runtime->metal_experts();
+            llama_ssd_cpu_sink_runtime * owner = cpu_sink_runtime->by_layer.at(il);
+            llama_ssd_metal_layer * state = nullptr;
+            if (metal && owner) {
+                std::lock_guard<std::mutex> lock(owner->mutex);
+                state = metal->layer(*owner, il, int(n_expert_used));
+                if (state && state->weights->ne[1] != n_expert_used) { state = nullptr; }
+            }
+            if (state) {
+                auto node = std::make_unique<llama_ssd_metal_resolve_node>();
+                node->runtime = owner;
+                node->state = state;
+                node->layer = il;
+                node->activation = ssd_cpu_sink_activation { SSD_CPU_SINK_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f, nullptr, 0.0f };
+                ggml_tensor * hint = cpu_sink_prefetch_hint;
+                ggml_tensor * rargs[] = {
+                    ggml_cont(ctx0, cur), ggml_cont(ctx0, selected_experts), ggml_cont(ctx0, weights),
+                    hint ? ggml_cont(ctx0, hint) : nullptr,
+                };
+                cb(rargs[0], "ffn_moe_cpu_sink_in", il);
+                cb(rargs[1], "ffn_moe_cpu_sink_ids", il);
+                cb(rargs[2], "ffn_moe_cpu_sink_weights", il);
+                // offsets: [nslots, n_tokens, role] (up, gate, down), each route's payload / 32 in the layer's import
+                ggml_tensor * offsets = ggml_custom_4d(ctx0, GGML_TYPE_I32, n_expert_used, n_tokens, 3, 1,
+                    rargs, hint ? 4 : 3, llama_ssd_metal_resolve_compute, GGML_N_TASKS_MAX, node.get());
+                res->metal_resolve_nodes.emplace_back(std::move(node));
+                cb(offsets, "ffn_moe_resolve", il);
+                ggml_backend_sched_set_tensor_backend(sched, offsets, backend_cpu);
+                ggml_tensor * id_up   = ggml_view_2d(ctx0, offsets, n_expert_used, n_tokens, offsets->nb[1], 0);
+                ggml_tensor * id_gate = ggml_view_2d(ctx0, offsets, n_expert_used, n_tokens, offsets->nb[1], offsets->nb[2]);
+                ggml_tensor * id_down = ggml_view_2d(ctx0, offsets, n_expert_used, n_tokens, offsets->nb[1], 2 * offsets->nb[2]);
+                ggml_tensor * x = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
+                ggml_tensor * up_out   = ggml_mul_mat_id(ctx0, state->view[SSD_EXPERT_UP], x, id_up);     // [n_ff, nslots, n_tokens]
+                cb(up_out, "ffn_moe_up", il);
+                ggml_tensor * gate_out = ggml_mul_mat_id(ctx0, state->view[SSD_EXPERT_GATE], x, id_gate);
+                cb(gate_out, "ffn_moe_gate", il);
+                ggml_tensor * act = ggml_swiglu_split(ctx0, gate_out, up_out);
+                cb(act, "ffn_moe_swiglu", il);
+                ggml_tensor * experts = ggml_mul_mat_id(ctx0, state->view[SSD_EXPERT_DOWN], act, id_down); // [n_embd, nslots, n_tokens]
+                cb(experts, "ffn_moe_down", il);
+                ggml_tensor * w = ggml_view_3d(ctx0, state->weights, 1, n_expert_used, n_tokens,
+                    state->weights->nb[1], state->weights->nb[2], 0);
+                experts = ggml_mul(ctx0, experts, w);
+                cb(experts, "ffn_moe_weighted", il);
+                // the routes' sum in slot order, as the graph's sum is taken
+                ggml_tensor * moe_out = nullptr;
+                for (int64_t i = 0; i < n_expert_used; ++i) {
+                    ggml_tensor * route = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], i * experts->nb[1]);
+                    moe_out = moe_out ? ggml_add(ctx0, moe_out, route) : route;
+                }
+                ggml_tensor * cpu_part = ggml_view_2d(ctx0, state->cpu_part, n_embd, n_tokens, state->cpu_part->nb[1], 0);
+                moe_out = ggml_add(ctx0, moe_out, cpu_part);
+                cb(moe_out, "ffn_moe_gpu", il);
+                ggml_build_forward_expand(gf, moe_out);
+                return moe_out;
+            }
+        }
 
         auto descriptor = std::make_unique<llama_ssd_cpu_sink_node>();
         descriptor->cpu_reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));
