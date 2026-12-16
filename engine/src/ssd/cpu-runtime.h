@@ -360,8 +360,8 @@ struct llama_ssd_cpu_sink_runtime {
 // SSDTEST_METAL_EXPERTS=1: a decode ubatch's routed layer goes to the sink as a resolver (ssd_cpu_sink_resolve_rows),
 // which finds each expert in the arena, or reads it into its slot there, and gives the GPU their payloads as offsets;
 // the GPU computes them with MUL_MAT_ID over the layer's import of the arena, viewed as [columns, rows, bytes / 32]
-// with a third stride of 32 bytes, so that an id is an offset / 32. A layer the sink cannot give the GPU whole comes
-// back computed (cpu_part) with its routes at zero weight.
+// with a third stride of 32 bytes, so that an id is an offset / 32. The experts the sink cannot give the GPU (a read
+// into the ring, a slot past the import) come back computed (cpu_part), their routes at zero weight on the GPU.
 inline bool llama_ssd_metal_experts_wanted() {
     static const bool on = [] {
         const char * v = std::getenv("SSDTEST_METAL_EXPERTS");

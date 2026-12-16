@@ -4655,6 +4655,111 @@ static void rows_tests(fixture_inputs & inputs, int threads, int depth) {
             std::string("rows_refused: another schedule was not refused: ") + error);
         std::printf("case=rows_refused status=PASS\n");
     }
+
+#if !defined(_WIN32)
+    // A device that reads the RAM cache in place (ssd_cpu_sink_resolve_rows, SSDTEST_METAL_EXPERTS): each route whose
+    // expert lies in its range goes to it, its roles' bytes there at their offsets, with its weight, and output gets
+    // zeros. A range that stops short leaves the experts past it to the CPU: their routes' sum is that of a run of those
+    // routes alone (bit for bit), and they go to the device at zero weight on the stand-in. An import at another
+    // generation takes none: the CPU computes the run.
+    {
+        ::setenv("SSDTEST_METAL_EXPERTS", "1", 1);
+        scoped_fixture_input policy(inputs, "cache_policy", "lru");
+        auto sink = make_sink(inputs, f, threads, depth);
+        ::unsetenv("SSDTEST_METAL_EXPERTS");
+        auto cpu = make_sink(inputs, f, threads, depth);
+        for (auto * s : { sink.get(), cpu.get() }) { configure_cache(s, 12 * unit, { 1, 2 }, 6); }
+        const ssd_cpu_sink_activation swiglu = { SSD_CPU_SINK_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f, nullptr, 0.0f };
+        const size_t latent = size_t(f.latent);
+        uint64_t token = 1;
+        ssd_cpu_sink_stats stats = {};
+        begin_cache(sink.get(), 46, token++);
+        run_rows_step(inputs, f, sink.get(), make_rows(1, 4, { 1, 2, 3, 4 }), rows_input(f, 1, 90), true, swiglu, stats);
+        const char * base = nullptr; uint64_t bytes = 0, generation = 0; int64_t spare[3] = {};
+        require(ssd_cpu_sink_arena_layer(sink.get(), 1, &base, &bytes, &generation, spare) && base && bytes,
+            "device: the arena has no range for layer 1");
+        require(spare[0] == 0 && spare[1] > 0 && spare[2] > spare[1], "device: the range has no stand-in first");
+        struct resolved { std::vector<float> output, weights; std::vector<int32_t> offsets; int on_device = 0; };
+        auto resolve = [&](const rows_step & s, const std::vector<float> & input, uint64_t reach, uint64_t at) {
+            resolved r;
+            const size_t n = s.ids.size();
+            r.output.assign(size_t(s.rows()) * latent, -7.0f); r.weights.assign(n, -7.0f); r.offsets.assign(3 * n, -7);
+            ssd_cpu_sink_device device = {};
+            device.base = base; device.bytes = reach; device.generation = at; device.align = 32;
+            for (int role = 0; role < 3; ++role) { device.spare[role] = spare[role]; }
+            device.offsets = r.offsets.data(); device.weights = r.weights.data();
+            char error[512] = {};
+            begin_cache(sink.get(), 46, token++);
+            require(ssd_cpu_sink_resolve_rows(sink.get(), s.layer, input.data(), s.ids.data(), s.weights.data(), s.nslots,
+                s.rows(), &swiglu, &device, r.output.data(), &stats, error, sizeof(error)), std::string("device: ") + error);
+            r.on_device = device.on_device;
+            return r;
+        };
+        // where each route's roles lie in the range: their offsets, the bytes of the fixture's expert there
+        auto device_routes = [&](const rows_step & s, const resolved & r, uint64_t reach, const std::string & what) {
+            const size_t n = s.ids.size();
+            std::vector<uint8_t> on(n, 0);
+            int count = 0;
+            // a route at zero weight (the CPU's, or an empty slot) reads the stand-in or a device route's expert
+            auto borrowed = [&](size_t k) {
+                for (size_t j = 0; j < n; ++j) {
+                    if (r.weights[j] == 0.0f) { continue; }
+                    bool same = true;
+                    for (int role = 0; role < 3; ++role) { same &= r.offsets[size_t(role) * n + k] == r.offsets[size_t(role) * n + j]; }
+                    if (same) { return true; }
+                }
+                bool stand_in = true;
+                for (int role = 0; role < 3; ++role) { stand_in &= r.offsets[size_t(role) * n + k] == int32_t(spare[role] / 32); }
+                return stand_in;
+            };
+            for (size_t k = 0; k < n; ++k) {
+                if (r.weights[k] == 0.0f) {
+                    require(borrowed(k), what + ": a route at zero weight reads neither the stand-in nor a device route's expert");
+                    continue;
+                }
+                require(s.ids[k] >= 0 && r.weights[k] == s.weights[k], what + ": a device route's weight");
+                for (int role = 0; role < 3; ++role) {
+                    const auto & e = f.entries.at({ tensor_name(s.layer, role), s.ids[k] });
+                    const uint64_t offset = uint64_t(r.offsets[size_t(role) * n + k]) * 32;
+                    require(offset + e.raw_bytes <= reach && !std::memcmp(base + offset, e.data.data(), e.raw_bytes),
+                        what + ": a device route's role is not its expert's bytes in the range");
+                }
+                on[k] = 1; ++count;
+            }
+            require(count == r.on_device, what + ": on_device is not the routes the device has");
+            return on;
+        };
+        const auto step = make_rows(1, 4, { 1, 2, 3, 4,  3, 1, -1, 5 });
+        const auto input = rows_input(f, step.rows(), 91);
+        // the whole range: every route on the device, zeros for the CPU's part
+        const auto whole = resolve(step, input, bytes, generation);
+        device_routes(step, whole, bytes, "device_whole");
+        require(whole.on_device == 7 && std::all_of(whole.output.begin(), whole.output.end(), [](float x) { return x == 0.0f; }),
+            "device_whole: the device does not have every route");
+        // a range that stops halfway through the slots the step's experts are in
+        std::vector<uint64_t> starts;
+        for (size_t k = 0; k < step.ids.size(); ++k) { if (step.ids[k] >= 0) { starts.push_back(uint64_t(whole.offsets[k]) * 32); } }
+        std::sort(starts.begin(), starts.end());
+        const uint64_t reach = starts[starts.size() / 2];
+        const auto part = resolve(step, input, reach, generation);
+        const auto on = device_routes(step, part, reach, "device_part");
+        require(part.on_device > 0 && part.on_device < 7, "device_part: the run was not split");
+        auto cpu_step = step;
+        for (size_t k = 0; k < step.ids.size(); ++k) { if (on[k]) { cpu_step.ids[k] = -1; cpu_step.weights[k] = 0.0f; } }
+        begin_cache(cpu.get(), 46, 1);
+        require(same_bits(part.output, run_rows_step(inputs, f, cpu.get(), cpu_step, input, true, swiglu, stats)),
+            "device_part: the CPU's part is not the run of its routes alone");
+        // an import at another generation: the CPU computes the whole run
+        const auto stale = resolve(step, input, bytes, generation + 1);
+        require(stale.on_device == 0 && std::all_of(stale.weights.begin(), stale.weights.end(), [](float w) { return w == 0.0f; }),
+            "device_stale: the device took routes of a stale import");
+        begin_cache(cpu.get(), 46, 2);
+        require(same_bits(stale.output, run_rows_step(inputs, f, cpu.get(), step, input, true, swiglu, stats)),
+            "device_stale: the CPU's run differs from the CPU path's");
+        std::printf("case=rows_device whole=%d part=%d of %zu status=PASS\n", whole.on_device, part.on_device,
+            step.ids.size());
+    }
+#endif
     std::printf("CPU_SINK_ROWS_OK threads=%d ring_experts=%d\n", threads, depth);
 }
 

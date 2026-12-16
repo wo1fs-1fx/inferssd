@@ -207,13 +207,15 @@ struct ssd_cpu_sink_device {
     int64_t spare[3];      // the stand-in's roles, bytes from base, or -1
     int32_t * offsets;     // out: [3][ntokens * nslots], role-major (up, gate, down): each route's payload, from base / align
     float * weights;       // out: [ntokens * nslots] each route's weight on the device (0: a dropped route, or the CPU's)
-    int32_t on_device;     // out: the routes the device computes (0: the CPU computed the run into output)
+    int32_t on_device;     // out: the routes (live slots) the device computes (0: the CPU computed the run into output)
 };
 // ssd_cpu_sink_run_rows for such a device: each expert the run selects is found in the RAM cache or read into its slot
-// (an admission) and published there, and offsets and weights give the device every route; output gets zeros. A run
-// the device cannot take whole (a read into the ring, a slot outside the range, an import at another generation, an
-// activation the device path has not: SwiGLU without a per-expert norm only) is computed here into output, as
-// run_rows computes it, and the device gets its routes at zero weight on the stand-in (or on an expert in the range).
+// (an admission) and published there, and offsets and weights give the device every route; output gets zeros. An
+// expert the device cannot read (a read into the ring, a payload outside its range) is computed here as run_rows
+// computes it, its routes' sum, each row's in its slot order, into output, and its routes go to the device at zero
+// weight on the stand-in (or on an expert in the range); the device takes the rest. A run the device can take none of
+// (an import at another generation, an activation the device path has not: SwiGLU without a per-expert norm only, an
+// expert the GPU tier holds) is computed here whole, as run_rows computes it.
 GGML_BACKEND_API bool ssd_cpu_sink_resolve_rows(
         struct ssd_cpu_sink * sink, int32_t layer, const float * input,
         const int32_t * ids, const float * weights, int nslots, int ntokens,
