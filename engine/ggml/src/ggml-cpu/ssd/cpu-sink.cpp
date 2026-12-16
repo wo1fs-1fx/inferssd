@@ -894,7 +894,7 @@ struct ssd_cpu_sink {
         return cache.layout_changes + discards;
     }
     struct device_counters {
-        uint64_t layers = 0, routes = 0, cpu_layers = 0, stale = 0, outside = 0, unsupported = 0, admissions = 0,
+        uint64_t layers = 0, routes = 0, cpu_layers = 0, stale = 0, outside = 0, ring = 0, unsupported = 0, admissions = 0,
             prefetch_waits = 0;
         double wait_us = 0;
     } device_stats;
@@ -908,7 +908,7 @@ struct ssd_cpu_sink {
         const ssd_expert_format & f = layout.formats[layout.layers[index].format];
         for (const auto & r : requests) {
             const int entry = r.cache_hit >= 0 ? r.cache_hit : r.cache_admit;
-            if (entry < 0 || r.vram_slot >= 0) { ++device_stats.outside; return false; }
+            if (entry < 0 || r.vram_slot >= 0) { ++device_stats.ring; return false; }
             for (int role = 0; role < 3; ++role) {
                 const char * at = cache.data(entry, role) + r.role[role].data_offset;
                 if (at < device.base || uint64_t(at - device.base) + f.role[role].bytes > device.bytes ||
@@ -5311,10 +5311,11 @@ extern "C" bool ssd_cpu_sink_arena_layer(struct ssd_cpu_sink * sink, int32_t lay
 extern "C" void ssd_cpu_sink_device_report(struct ssd_cpu_sink * sink) {
     if (!sink) { return; }
     const auto & d = sink->device_stats;
-    std::fprintf(stderr, "[ssd_device_run] layers=%llu routes=%llu cpu_layers=%llu stale=%llu outside=%llu unsupported=%llu "
-        "admissions=%llu prefetch_waits=%llu wait_ms=%.1f generation=%llu\n", (unsigned long long) d.layers,
+    std::fprintf(stderr, "[ssd_device_run] layers=%llu routes=%llu cpu_layers=%llu stale=%llu outside=%llu ring=%llu "
+        "unsupported=%llu admissions=%llu prefetch_waits=%llu wait_ms=%.1f generation=%llu\n", (unsigned long long) d.layers,
         (unsigned long long) d.routes, (unsigned long long) d.cpu_layers, (unsigned long long) d.stale,
-        (unsigned long long) d.outside, (unsigned long long) d.unsupported, (unsigned long long) d.admissions,
+        (unsigned long long) d.outside, (unsigned long long) d.ring, (unsigned long long) d.unsupported,
+        (unsigned long long) d.admissions,
         (unsigned long long) d.prefetch_waits, d.wait_us / 1e3, (unsigned long long) sink->arena_generation.load());
 }
 
