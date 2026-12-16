@@ -1,4 +1,5 @@
 #include "ssd/cpu-sink.h"
+#include "ggml-backend-impl.h"
 #include "ssd/cpu-sink-internal.h"
 #include "ssd/runtime.h"
 #include "ssd/testing.h"
@@ -4792,6 +4793,8 @@ static bool sink_run_decode(
     sink_error(error, error_size, "");
     if (stats) { *stats = {}; }
     if (!sink) { sink_error(error, error_size, "null CPU sink"); return false; }
+    const bool ssdtl = ggml_ssdtl_on() == 1;
+    if (ssdtl) { ggml_ssdtl_add(GGML_SSDTL_SINK, layer, 0, 0, ntokens, 0); }
     std::lock_guard<sink_run_mutex> serial(sink->run_mutex);
     sink->lookahead_quiesce(); // decode is no grouped prefill: the ring is the run's alone
     sink->cache.return_borrowed(-1); // and its layers keep their own slots
@@ -4828,7 +4831,9 @@ static bool sink_run_decode(
         sink->activation_kind = activation->kind;
         sink->beta = activation->situ_beta; sink->linear_beta = activation->situ_linear_beta;
         sink->swiglu_limit = activation->swiglu_limit;
+        if (ssdtl) { ggml_ssdtl_add(GGML_SSDTL_SINK, layer, 1, 0, 0, 0); }
         sink->prepare(index, ids, weights, nslots, true, ntokens);
+        if (ssdtl) { ggml_ssdtl_add(GGML_SSDTL_SINK, layer, 2, sink->vram.hits, int32_t(sink->requests.size()), 0); }
         sink->prefetch_keep_used_hits();
         sink->prefetch_count_used();
         if (sink->timeline_active) {
@@ -4847,6 +4852,7 @@ static bool sink_run_decode(
         }
         std::fill(output, output + size_t(ntokens) * size_t(sink->latent), 0.0f);
         sink->current.input_quantize_us = elapsed_us(compute_start);
+        if (ssdtl) { ggml_ssdtl_add(GGML_SSDTL_SINK, layer, 3, 0, 0, 0); }
         if (sink->profile_enabled) { sink->current.compute_cpu_us += sink_thread_cpu_us() - quant_cpu_start; }
         sink->current.compute_us += sink->current.input_quantize_us;
         if (ntokens > 1) {
@@ -4858,9 +4864,11 @@ static bool sink_run_decode(
         sink->prefetch_schedule(index, !sink->io_requests.empty());
         // The plan reads nothing the reads change (its landing times start at plan.start): planned once they run.
         sink->plan_decode_layer();
+        if (ssdtl) { ggml_ssdtl_add(GGML_SSDTL_SINK, layer, 4, 0, 0, 0); }
         if (sink->nonblocking_down_sched) {
             sink->run_nonblocking_down_schedule();
         }
+        if (ssdtl) { ggml_ssdtl_add(GGML_SSDTL_SINK, layer, 5, 0, 0, 0); }
         const size_t blocking_experts = sink->nonblocking_down_sched ? 0 :
             sink->requests.size() - size_t(sink->vram.hits);
         for (size_t ordinal = 0; ordinal < blocking_experts; ++ordinal) {
@@ -4962,6 +4970,7 @@ static bool sink_run_decode(
         }
         ssd::place::observe_read_rate(sink->learning, sink->current.read_bytes, sink->current.io_us);
         sink->vram.finish(sink->expert_output.data(), size_t(sink->latent), sink->cache, sink->requests);
+        if (ssdtl) { ggml_ssdtl_add(GGML_SSDTL_SINK, layer, 6, 0, 0, 0); }
         const double lanes_us = elapsed_us(sink->plan.start);
         sink->report_miss_cost();
         sink->vram.set_host_demand(sink->host_demand());
@@ -4994,6 +5003,7 @@ static bool sink_run_decode(
             if (sink->profile_enabled) { sink->current.compute_cpu_us += sink_thread_cpu_us() - cpu_start; }
         }
         if (sink->timeline_active) { sink->timeline_call[5] = ggml_time_us(); }
+        if (ssdtl) { ggml_ssdtl_add(GGML_SSDTL_SINK, layer, 7, 0, 0, 0); }
         sink->current.total_us = elapsed_us(start);
         sink->current.read_completions = sink->ring.completed() - completed_before;
         sink->current.pending_reads = sink->ring.pending();
@@ -5002,6 +5012,7 @@ static bool sink_run_decode(
         if (stats) { *stats = sink->current; }
         sink->print_observation(true);
         const auto published = sink->publish_observation(true);
+        if (ssdtl) { ggml_ssdtl_add(GGML_SSDTL_SINK, layer, 8, 0, 0, 0); }
         if (!published) { sink_error(error, error_size, published.error.c_str()); return false; }
         return true;
     } catch (const std::exception & e) {

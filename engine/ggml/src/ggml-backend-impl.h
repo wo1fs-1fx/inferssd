@@ -10,6 +10,27 @@ extern "C" {
 
     #define GGML_BACKEND_API_VERSION 2
 
+    // SSDTEST timeline (a local measuring aid, off unless SSDTEST_TIMELINE names a file): fixed-size records written
+    // into that file through a shared mapping, so a record survives the process however it ends. kind: what happened;
+    // t_ns: CLOCK_UPTIME_RAW, the clock Metal's GPUStartTime/GPUEndTime count in. See ggml-backend.cpp.
+    enum ggml_ssdtl_kind {
+        GGML_SSDTL_GRAPH_BEGIN = 1,  // a = n_splits, c = graph seq
+        GGML_SSDTL_GRAPH_END   = 2,
+        GGML_SSDTL_SPLIT_BEGIN = 3,  // a = split, b = 1 GPU / 0 CPU, c = n_nodes, d = first input's ne[1]
+        GGML_SSDTL_SPLIT_READY = 4,  // its inputs are in place
+        GGML_SSDTL_SPLIT_DONE  = 5,  // its compute call returned (a GPU split: encoded and committed)
+        GGML_SSDTL_CB_GPU      = 6,  // a = split, b = command buffer, t = GPU start, d = GPU end - start (us x 1000)
+        GGML_SSDTL_SYNC_BEGIN  = 7,  // a Metal synchronize that waits
+        GGML_SSDTL_SYNC_END    = 8,
+        GGML_SSDTL_SINK        = 9,  // a = layer, b = phase (sink_run_decode's steps), c = vram hits
+    };
+    GGML_API int      ggml_ssdtl_on(void);
+    GGML_API uint64_t ggml_ssdtl_now(void);
+    GGML_API void     ggml_ssdtl_add(uint32_t kind, int32_t a, int32_t b, int32_t c, int32_t d, uint64_t t_ns);
+    GGML_API void     ggml_ssdtl_set_split(int32_t split, int32_t graph);  // the split the scheduler is computing
+    GGML_API int32_t  ggml_ssdtl_split(void);
+    GGML_API int32_t  ggml_ssdtl_graph(void);
+
     //
     // Backend buffer type
     //

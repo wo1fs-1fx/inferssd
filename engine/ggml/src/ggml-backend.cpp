@@ -1941,6 +1941,77 @@ void ggml_backend_sched_ssd_copy_stats_get(ggml_backend_sched_t sched,
     if (sched && sched->ssd_hooks) { sched->ssd_hooks->stats(sched->ssd_userdata, stats); }
 }
 
+// ---- SSDTEST timeline (see ggml-backend-impl.h) --------------------------------------------------------------------
+#if defined(__APPLE__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <time.h>
+struct ggml_ssdtl_record { uint64_t t; uint32_t kind; int32_t a, b, c, d; uint32_t pad; };
+static_assert(sizeof(ggml_ssdtl_record) == 32, "timeline record");
+static std::atomic<int>       ggml_ssdtl_state{-1};   // -1 unknown, 0 off, 1 on
+static ggml_ssdtl_record *    ggml_ssdtl_records = nullptr;
+static std::atomic<uint64_t> * ggml_ssdtl_count = nullptr;
+static uint64_t               ggml_ssdtl_cap = 0;
+static std::atomic<int32_t>   ggml_ssdtl_cur_split{-1};
+static std::atomic<int32_t>   ggml_ssdtl_cur_graph{-1};
+static std::mutex             ggml_ssdtl_mutex;
+
+static int ggml_ssdtl_open(void) {
+    std::lock_guard<std::mutex> lock(ggml_ssdtl_mutex);
+    int state = ggml_ssdtl_state.load();
+    if (state >= 0) { return state; }
+    const char * path = getenv("SSDTEST_TIMELINE");
+    state = 0;
+    if (path && *path) {
+        const char * cap_env = getenv("SSDTEST_TIMELINE_RECORDS");
+        const uint64_t cap = cap_env ? strtoull(cap_env, nullptr, 10) : (uint64_t(1) << 22);
+        // the header is one record: its t holds the count
+        const size_t bytes = size_t(cap + 1) * sizeof(ggml_ssdtl_record);
+        const int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0 && ftruncate(fd, (off_t) bytes) == 0) {
+            void * base = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            if (base != MAP_FAILED) {
+                ggml_ssdtl_count = reinterpret_cast<std::atomic<uint64_t> *>(base);
+                ggml_ssdtl_records = reinterpret_cast<ggml_ssdtl_record *>(base) + 1;
+                ggml_ssdtl_cap = cap;
+                state = 1;
+                fprintf(stderr, "[ssdtest_timeline] path=%s records=%llu\n", path, (unsigned long long) cap);
+            }
+        }
+        if (fd >= 0) { close(fd); }
+        if (!state) { fprintf(stderr, "[ssdtest_timeline] cannot map %s\n", path); }
+    }
+    ggml_ssdtl_state.store(state);
+    return state;
+}
+int ggml_ssdtl_on(void) {
+    const int state = ggml_ssdtl_state.load(std::memory_order_relaxed);
+    return state >= 0 ? state : ggml_ssdtl_open();
+}
+uint64_t ggml_ssdtl_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+void ggml_ssdtl_add(uint32_t kind, int32_t a, int32_t b, int32_t c, int32_t d, uint64_t t_ns) {
+    if (ggml_ssdtl_on() != 1) { return; }
+    const uint64_t i = ggml_ssdtl_count->fetch_add(1, std::memory_order_relaxed);
+    if (i >= ggml_ssdtl_cap) { return; }
+    ggml_ssdtl_records[i] = { t_ns ? t_ns : ggml_ssdtl_now(), kind, a, b, c, d, 0 };
+}
+void ggml_ssdtl_set_split(int32_t split, int32_t graph) {
+    ggml_ssdtl_cur_split.store(split, std::memory_order_relaxed);
+    ggml_ssdtl_cur_graph.store(graph, std::memory_order_relaxed);
+}
+int32_t ggml_ssdtl_split(void) { return ggml_ssdtl_cur_split.load(std::memory_order_relaxed); }
+int32_t ggml_ssdtl_graph(void) { return ggml_ssdtl_cur_graph.load(std::memory_order_relaxed); }
+#else
+int ggml_ssdtl_on(void) { return 0; }
+uint64_t ggml_ssdtl_now(void) { return 0; }
+void ggml_ssdtl_add(uint32_t, int32_t, int32_t, int32_t, int32_t, uint64_t) {}
+void ggml_ssdtl_set_split(int32_t, int32_t) {}
+int32_t ggml_ssdtl_split(void) { return -1; }
+int32_t ggml_ssdtl_graph(void) { return -1; }
+#endif
+// ---------------------------------------------------------------------------------------------------------------------
+
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
@@ -1949,10 +2020,22 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     std::vector<int32_t> ids;
     std::vector<ggml_bitset_t> used_ids;
 
+    static std::atomic<int32_t> ssdtl_graphs{0};
+    const bool ssdtl = ggml_ssdtl_on() == 1;
+    const int32_t ssdtl_graph = ssdtl ? ssdtl_graphs.fetch_add(1) : -1;
+    if (ssdtl) { ggml_ssdtl_add(GGML_SSDTL_GRAPH_BEGIN, sched->n_splits, 0, ssdtl_graph, sched->graph.n_nodes, 0); }
+
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
+        const int32_t ssdtl_gpu = ssdtl ? int32_t(ggml_backend_dev_type(ggml_backend_get_device(split_backend)) !=
+            GGML_BACKEND_DEVICE_TYPE_CPU) : 0;
+        if (ssdtl) {
+            ggml_ssdtl_set_split(split_id, ssdtl_graph);
+            ggml_ssdtl_add(GGML_SSDTL_SPLIT_BEGIN, split_id, ssdtl_gpu, split->graph.n_nodes,
+                split->n_inputs > 0 ? int32_t(split->inputs[0]->ne[1]) : -1, 0);
+        }
         // the backends whose reads of this split's inputs are queued, synchronized once each before the split runs
         ggml_backend_t queued_reads[GGML_SCHED_MAX_BACKENDS];
         int n_queued_reads = 0;
@@ -2111,9 +2194,11 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         for (int i = 0; i < n_queued_reads; i++) {
             ggml_backend_synchronize(queued_reads[i]);
         }
+        if (ssdtl) { ggml_ssdtl_add(GGML_SSDTL_SPLIT_READY, split_id, ssdtl_gpu, 0, 0, 0); }
 
         if (!sched->callback_eval) {
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+            if (ssdtl) { ggml_ssdtl_add(GGML_SSDTL_SPLIT_DONE, split_id, ssdtl_gpu, int32_t(ec), 0, 0); }
             if (ec != GGML_STATUS_SUCCESS) {
                 return ec;
             }
@@ -2166,6 +2251,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
             }
         }
+    }
+    if (ssdtl) {
+        ggml_ssdtl_set_split(-1, ssdtl_graph);
+        ggml_ssdtl_add(GGML_SSDTL_GRAPH_END, sched->n_splits, 0, ssdtl_graph, 0, 0);
     }
 
     return GGML_STATUS_SUCCESS;

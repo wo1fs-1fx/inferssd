@@ -16,6 +16,21 @@
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 
+// SSDTEST timeline: a command buffer's GPU start and end, recorded when it completes
+static void ggml_metal_ssdtl_watch(id<MTLCommandBuffer> cmd_buf, int cb_idx) {
+    if (ggml_ssdtl_on() != 1) {
+        return;
+    }
+    const int32_t split = ggml_ssdtl_split();
+    const int32_t graph = ggml_ssdtl_graph();
+    [cmd_buf addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+        const double s = [cb GPUStartTime], e = [cb GPUEndTime];
+        if (e > s && s > 0) {
+            ggml_ssdtl_add(GGML_SSDTL_CB_GPU, split, cb_idx, graph, (int32_t) ((e - s) * 1e9), (uint64_t) (s * 1e9));
+        }
+    }];
+}
+
 // max number of MTLCommandBuffer used to submit a graph for processing
 #define GGML_METAL_MAX_COMMAND_BUFFERS 8
 
@@ -239,7 +254,10 @@ const char * ggml_metal_get_name(ggml_metal_t ctx) {
 void ggml_metal_synchronize(ggml_metal_t ctx) {
     // wait for any backend operations to finish
     if (ctx->cmd_buf_last) {
+        const bool ssdtl = ggml_ssdtl_on() == 1;
+        if (ssdtl) { ggml_ssdtl_add(GGML_SSDTL_SYNC_BEGIN, ggml_ssdtl_split(), 0, ggml_ssdtl_graph(), 0, 0); }
         [ctx->cmd_buf_last waitUntilCompleted];
+        if (ssdtl) { ggml_ssdtl_add(GGML_SSDTL_SYNC_END, ggml_ssdtl_split(), 0, ggml_ssdtl_graph(), 0, 0); }
         ctx->cmd_buf_last = nil;
     }
 
@@ -524,6 +542,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 [ctx->cmd_bufs[n_cb].obj release];
             }
             ctx->cmd_bufs[n_cb].obj = cmd_buf;
+            ggml_metal_ssdtl_watch(cmd_buf, n_cb);
 
             [cmd_buf enqueue];
 
@@ -543,6 +562,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 [ctx->cmd_bufs[cb_idx].obj release];
             }
             ctx->cmd_bufs[cb_idx].obj = cmd_buf;
+            ggml_metal_ssdtl_watch(cmd_buf, cb_idx);
 
             // always enqueue the first two command buffers
             // enqueue all of the command buffers if we don't need to abort
