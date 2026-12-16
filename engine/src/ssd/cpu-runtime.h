@@ -401,10 +401,14 @@ struct llama_ssd_metal_experts {
     std::vector<std::unique_ptr<llama_ssd_metal_layer>> layers; // by model layer
     std::vector<std::unique_ptr<llama_ssd_metal_resolve_node>> nodes;
     uint64_t imports = 0;                    // changes with every import: a graph built before it is not reused
-    uint64_t generation = 0;                 // the sink's, at the last refresh
+    uint64_t made = 0, reimports = 0;        // layers imported, and imports dropped for a changed range
     bool failed = false;
 
     ~llama_ssd_metal_experts() {
+        if (dev) {
+            std::fprintf(stderr, "[ssd_metal_experts] layers imported=%llu dropped for a changed range=%llu\n",
+                (unsigned long long) made, (unsigned long long) reimports);
+        }
         for (auto & l : layers) { if (l && l->buffer) { ggml_backend_buffer_free(l->buffer); } }
         if (io_buffer) { ggml_backend_buffer_free(io_buffer); }
         if (io_memory) { std::free(io_memory); }
@@ -455,22 +459,23 @@ struct llama_ssd_metal_experts {
         return ggml_new_tensor_3d(ctx, type, ne0, ne1, ne2);
     }
 
-    // The sink's arena changed under an import (pages discarded, slots enabled, the arena remapped): every import
-    // goes, and the next graph imports again. Between graphs only (the GPU has finished the last one).
+    // A layer's import whose range changed (its slots' pages discarded, the layers' ranges or the arena remapped: the
+    // layer's generation is not the import's; or slots enabled past it: the range is longer) goes, and the next graph
+    // imports that layer again; the other layers keep theirs. Between graphs only (the GPU has finished the last one).
     uint64_t refresh(llama_ssd_cpu_sink_runtime & runtime) {
         if (!dev || !runtime.sink || !runtime.arena_layer) { return imports; }
-        const char * base = nullptr; uint64_t bytes = 0, now = 0; int64_t spare[3];
-        const int32_t any = runtime.layout.abi()->layers[0].id;
-        runtime.arena_layer(runtime.sink, any, &base, &bytes, &now, spare);
-        if (now != generation) {
-            generation = now;
-            bool dropped = false;
-            for (auto & l : layers) {
-                if (l && l->buffer) { ggml_backend_buffer_free(l->buffer); l->buffer = nullptr; dropped = true; }
-                if (l) { for (auto & v : l->view) { v = nullptr; } }
-            }
-            if (dropped) { ++imports; }
+        bool dropped = false;
+        for (size_t id = 0; id < layers.size(); ++id) {
+            auto & l = layers[id];
+            if (!l || !l->buffer) { continue; }
+            const char * base = nullptr; uint64_t bytes = 0, now = 0; int64_t spare[3];
+            const bool ok = runtime.arena_layer(runtime.sink, int32_t(id), &base, &bytes, &now, spare);
+            if (ok && now == l->generation && base == l->base && bytes == l->bytes) { continue; }
+            ggml_backend_buffer_free(l->buffer); l->buffer = nullptr;
+            for (auto & v : l->view) { v = nullptr; }
+            dropped = true; ++reimports;
         }
+        if (dropped) { ++imports; }
         return imports;
     }
 
@@ -527,7 +532,7 @@ struct llama_ssd_metal_experts {
             }
             l.base = base; l.bytes = bytes; l.generation = gen; l.buffer = buffer;
             for (int r = 0; r < 3; ++r) { l.spare[r] = spare[r]; }
-            ++imports;
+            ++imports; ++made;
         }
         return &l;
     }

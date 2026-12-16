@@ -874,10 +874,25 @@ struct ssd_cpu_sink {
 
     // ---- A device that reads the RAM cache's arena in place (ssd_cpu_sink_resolve_rows) ----
     // Changes before any slot's pages are discarded and before the arena goes (host_unlock): an import of the arena
-    // made at another generation may hold pages the arena no longer has.
+    // made at another generation may hold pages the arena no longer has (a discard maps fresh pages over a slot; the
+    // device keeps reading the old ones). Counted per cache layer as well, so a discard re-imports only its layer.
     std::atomic<uint64_t> arena_generation{1};
-    // what a device's import is valid at: pages discarded or the arena gone (arena_generation), or slots enabled
-    uint64_t device_generation() const { return arena_generation.load() + cache.layout_changes; }
+    static constexpr size_t device_layer_max = 1024;
+    std::array<std::atomic<uint64_t>, device_layer_max> layer_discards{};
+    // The cache layer that holds layer `id`'s slots, or -1.
+    int cache_layer_of(int32_t id) const {
+        for (size_t i = 0; i < cache.layers.size(); ++i) { if (cache.layers[i].id == id) { return int(i); } }
+        return -1;
+    }
+    // What a device's import of layer `id`'s range is valid at: the layers' ranges or the arena unchanged
+    // (layout_changes) and none of the layer's slots discarded since. Enabling slots leaves an import valid for the
+    // slots it covers (device_takes refuses a route past it).
+    uint64_t device_generation(int32_t id) const {
+        const int i = cache_layer_of(id);
+        const uint64_t discards = i >= 0 && size_t(i) < device_layer_max ? layer_discards[size_t(i)].load() :
+            arena_generation.load();
+        return cache.layout_changes + discards;
+    }
     struct device_counters {
         uint64_t layers = 0, routes = 0, cpu_layers = 0, stale = 0, outside = 0, unsupported = 0, admissions = 0,
             prefetch_waits = 0;
@@ -888,7 +903,7 @@ struct ssd_cpu_sink {
     // path has (SwiGLU, no per-expert norm), with the import made at the arena's current generation.
     bool device_takes(int index, const ssd_cpu_sink_device & device, const ssd_cpu_sink_activation & a) {
         if (!device.base || !device.bytes || !device.offsets || !device.weights || !device.align) { return false; }
-        if (device.generation != device_generation()) { ++device_stats.stale; return false; }
+        if (device.generation != device_generation(layout.layers[index].id)) { ++device_stats.stale; return false; }
         if (a.post_exp_norm || a.kind != SSD_CPU_SINK_ACTIVATION_SWIGLU) { ++device_stats.unsupported; return false; }
         const ssd_expert_format & f = layout.formats[layout.layers[index].format];
         for (const auto & r : requests) {
@@ -918,7 +933,8 @@ struct ssd_cpu_sink {
     // For a run the CPU computed (device_takes refused it): roles the device can read at zero weight, an expert's own
     // (finite whatever it is): a request's inside the range, else any valid entry of the layer's inside it. False: none.
     bool device_dummy(int index, const ssd_cpu_sink_device & device, int32_t out[3]) {
-        if (!device.base || !device.bytes || !device.align || device.generation != device_generation()) { return false; }
+        if (!device.base || !device.bytes || !device.align ||
+                device.generation != device_generation(layout.layers[index].id)) { return false; }
         const ssd_expert_format & f = layout.formats[layout.layers[index].format];
         auto inside = [&](int entry, const uint64_t data_offset[3]) {
             for (int role = 0; role < 3; ++role) {
@@ -2517,6 +2533,10 @@ struct ssd_cpu_sink {
     // ones registered for in-place reads (else the device would keep the old pages and read stale bytes).
     void host_unlock(size_t first, size_t count) {
         arena_generation.fetch_add(1);
+        for (size_t i = 0; i < cache.layers.size() && i < device_layer_max; ++i) {
+            const auto & l = cache.layers[i];
+            if (first < l.begin + l.count && l.begin < first + count) { layer_discards[i].fetch_add(1); }
+        }
         host_lock.unlock(first, count, cache.arena, cache.stride);
         auto & imported = slot_imports.imported;
         for (size_t s = first; s < imported.size() && s - first < count; ++s) {
@@ -5255,7 +5275,7 @@ extern "C" bool ssd_cpu_sink_arena_layer(struct ssd_cpu_sink * sink, int32_t lay
     if (!sink || !base || !bytes || !generation || !spare) { return false; }
     std::lock_guard<sink_run_mutex> serial(sink->run_mutex);
     const auto & c = sink->cache;
-    *base = nullptr; *bytes = 0; *generation = sink->device_generation();
+    *base = nullptr; *bytes = 0; *generation = sink->device_generation(layer);
     spare[0] = spare[1] = spare[2] = -1;
     if (!c.arena || !c.stride) { return false; }
     const int index = sink->index_of(layer);
@@ -5263,13 +5283,16 @@ extern "C" bool ssd_cpu_sink_arena_layer(struct ssd_cpu_sink * sink, int32_t lay
     for (const auto & l : c.layers) {
         if (l.id != layer) { continue; }
         // the layer's stand-in, its first slot (never enabled: its pages read zero), then its slots from the next,
-        // while each is enabled and resident: what the device can read in place
+        // while each is enabled: what the device can read in place. Metal wires a mapped range's every page on its
+        // first use (zero-filling the ones never touched), so the range stops at the enabled slots, which the cache's
+        // budget counts. A slot enabled later lies past the import: the import stays valid for what it covers (a route
+        // into the new slot is computed on the CPU), and the runtime imports the layer again for its longer range.
+        // Only a discard, which maps fresh pages over a slot, leaves the device reading old pages: the layer's
+        // generation changes first (host_unlock).
         const size_t first = c.device_spare && l.count ? 1 : 0;
         if (first && (c.entries[l.begin].enabled || c.entries[l.begin].resident || c.entries[l.begin].was_released)) {
             return false;
         }
-        // (an enabled slot not resident yet is committed by its first admission; the device's mapping may touch its
-        // pages first, as zero pages)
         size_t n = 0;
         while (first + n < l.count && c.entries[l.begin + first + n].enabled) { ++n; }
         if (!n) { return false; }
@@ -5279,7 +5302,7 @@ extern "C" bool ssd_cpu_sink_arena_layer(struct ssd_cpu_sink * sink, int32_t lay
             uint64_t role_at = 0;
             for (int role = 0; role < 3; ++role) { spare[role] = int64_t(role_at); role_at += c.role_bytes[role]; }
         }
-        *generation = sink->device_generation();
+        *generation = sink->device_generation(layer);
         return true;
     }
     return false;

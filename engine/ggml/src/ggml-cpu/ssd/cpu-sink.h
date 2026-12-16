@@ -191,11 +191,12 @@ GGML_BACKEND_API bool ssd_cpu_sink_run_activation(
 // (READY_FIRST and NONBLOCKING_DOWN_SCHED, as production runs), and computes on the CPU every expert the tier does
 // not hold.
 // A device that reads host memory in place (Metal on Apple silicon) computes a decode run's routed experts from the
-// RAM cache's arena, where they are: each routed layer's slots from its first, while enabled and resident, one range
-// (ssd_cpu_sink_arena_layer gives it, and the generation it is valid at: the generation changes before any of the
-// arena's pages are discarded and before the arena goes, so an import made at another one may hold old pages). The
-// range takes one slot more where the layer has one past it, which no expert has used: its roles are zero bytes, the
-// device's stand-in (spare, bytes from base; -1 without one).
+// RAM cache's arena, where they are: each routed layer's slots from its first, while enabled, one range
+// (ssd_cpu_sink_arena_layer gives it, and the generation it is valid at: a layer's generation changes before any of
+// its slots' pages are discarded, and every layer's when the layers' ranges or the arena change, so an import made at
+// another one may hold old pages; enabling slots changes none, and a slot enabled after an import lies past it). The
+// range's first slot is never enabled where the sink keeps stand-ins: its roles are zero bytes, the device's stand-in
+// (spare, bytes from base; -1 without one).
 GGML_BACKEND_API bool ssd_cpu_sink_arena_layer(struct ssd_cpu_sink * sink, int32_t layer, const char ** base,
         uint64_t * bytes, uint64_t * generation, int64_t spare[3]);
 struct ssd_cpu_sink_device {

@@ -142,7 +142,8 @@ struct expert_cache {
     // A device that reads the arena in place (SSDTEST_METAL_EXPERTS) keeps each layer's first slot as its stand-in:
     // never enabled, so never committed, admitted or discarded, its pages read zero. 0 or 1, set before configure.
     size_t device_spare = 0;
-    // Changes whenever slots are enabled: a device's import of a layer's slots may no longer cover them.
+    // Changes when the layers' ranges or the arena change (geometry, release): a device's import of a layer's slots
+    // may then no longer be that layer's. Enabling slots leaves an import valid for the slots it covers.
     uint64_t layout_changes = 0;
     size_t read_bytes[3] = {};
     int32_t layer_experts = 0;
@@ -618,7 +619,6 @@ struct expert_cache {
         for (auto & e : entries) { e.enabled = true; }
         stats.enabled_bytes = multiply(entries.size(), stride);
         keep_spares();
-        ++layout_changes;
         elastic_prefill = false;
         if (before != entries.size()) {
             ++stats.phase_grows;
@@ -835,7 +835,6 @@ struct expert_cache {
                 if (entries[i].enabled) { continue; }
                 entries[i].enabled = true; ++have;
                 stats.enabled_bytes = add(stats.enabled_bytes, stride);
-                ++layout_changes;
             }
         }
     }
