@@ -916,12 +916,17 @@ struct expert_cache {
     }
     // A device that maps a layer's enabled slots (device_spare) wires every page of its range on first use, zero-filling
     // the ones never touched: an enabled slot the cache has not committed (one it enabled for room it means to fill) is
-    // committed then. It counts as committed from the mapping, as an admission's first touch would count it, so that an
+    // committed then, and its pages touched, as an admission touches the slot it fills. macOS charges a page to the
+    // process's footprint, which the host budget's envelope measures, at the CPU's first touch and never charges one the
+    // device wires first, so an untouched slot only the device used would take memory no budget sees. The slot is fresh
+    // pages (never touched, or discarded), which the zeros keep. It counts as committed from the mapping, so that an
     // admission into it asks for no room the device has taken already. A slot a read is reserved for commits on its own.
     void commit_for_device(size_t index) {
         if (index >= entries.size()) { return; }
         entry & e = entries[index];
         if (!e.enabled || e.resident || e.reserved || e.inflight) { return; }
+        if (!arena || !commit_slots(index, 1)) { return; }
+        touch_pages(arena + index * stride, stride, size_t(page_size));
         if (e.was_released) {
             stats.refaulted_bytes = add(stats.refaulted_bytes, stride);
             e.was_released = false;

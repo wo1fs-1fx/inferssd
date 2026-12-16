@@ -4,7 +4,24 @@
 #include "test-resources.h"
 #include <stdexcept>
 #include <vector>
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#endif
 using sink_cache = ssd::host::expert_cache;
+#if !defined(_WIN32)
+// How many of a range's pages are resident (mincore), or SIZE_MAX when it cannot tell.
+static size_t pages_in_core(char * p, size_t bytes, size_t page) {
+#if defined(__APPLE__)
+    std::vector<char> in(bytes / page);
+#else
+    std::vector<unsigned char> in(bytes / page);
+#endif
+    if (mincore(p, bytes, in.data()) != 0) { return SIZE_MAX; }
+    size_t n = 0;
+    for (auto v : in) { n += (v & 1) != 0; }
+    return n;
+}
+#endif
 using sink_request = ssd::host::expert_request;
 int main() {
     // As llama_backend_init does: on Windows ggml_time_us divides by the timer frequency this records.
@@ -259,9 +276,22 @@ int main() {
             c->entries[5].valid = c->entries[6].valid = c->entries[7].valid = false;
             c->stats.committed_bytes = c->stats.valid_bytes = 4 * stride;
             c->entries[6].reserved = true; c->entries[7].was_released = true;
+#if !defined(_WIN32)
+            // the slots it does not hold are fresh pages, as a discard leaves them; the mapping touches the ones it
+            // commits, so that the OS charges them to the process (macOS charges no page the device wires first)
+            for (size_t i : {size_t(5), size_t(6), size_t(7)}) { require(ssd::platform::arena_discard(arena + i * stride, stride)); }
+            require(pages_in_core(arena + 5 * stride, 3 * stride, page) == 0);
+#endif
             for (size_t i = 0; i < slots; ++i) { c->commit_for_device(i); }
             require(c->entries[5].resident && !c->entries[6].resident && c->entries[7].resident && !c->entries[0].resident);
             require(c->stats.committed_bytes == 6 * stride && c->stats.refaulted_bytes == stride && !c->entries[7].was_released);
+#if !defined(_WIN32)
+            require(pages_in_core(arena + 5 * stride, stride, page) == stride / page);
+            require(pages_in_core(arena + 6 * stride, stride, page) == 0); // reserved: its read commits it
+            require(pages_in_core(arena + 7 * stride, stride, page) == stride / page);
+#endif
+            // a slot it holds keeps its bytes
+            require(filled(1, 1) && filled(3, 3) && c->entries[3].id == 13);
             c->entries[6].reserved = false;
         }
         ssd::platform::arena_release(arena, slots * stride);
