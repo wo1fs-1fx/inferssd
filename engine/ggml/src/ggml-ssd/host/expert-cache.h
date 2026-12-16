@@ -139,6 +139,11 @@ struct expert_cache {
     // A slot holds each role's largest read (the expert layout's read_bytes, set by configure), one role after the
     // other; stride is 0 while the cache has no geometry.
     size_t stride = 0, role_bytes[3] = {};
+    // A device that reads the arena in place (SSDTEST_METAL_EXPERTS) keeps each layer's first slot as its stand-in:
+    // never enabled, so never committed, admitted or discarded, its pages read zero. 0 or 1, set before configure.
+    size_t device_spare = 0;
+    // Changes whenever slots are enabled: a device's import of a layer's slots may no longer cover them.
+    uint64_t layout_changes = 0;
     size_t read_bytes[3] = {};
     int32_t layer_experts = 0;
     int quota = 8;
@@ -356,6 +361,7 @@ struct expert_cache {
         // A room-sized cache comes back at the size it last had (capacity_bytes); every other cache at all its slots.
         const bool sized = room_sized();
         for (auto & e : entries) { e = {}; e.enabled = !sized; }
+        ++layout_changes;
         lent.clear();
         for (size_t layer_index = 0; layer_index < layers.size(); ++layer_index) {
             auto & l = layers[layer_index];
@@ -367,6 +373,7 @@ struct expert_cache {
             }
         }
         if (!entries.empty() && !sized) { stats.enabled_bytes = stats.capacity_bytes; }
+        if (!sized) { keep_spares(); }
         if (!entries.empty() && sized && stride) { enable_to(size_t(stats.capacity_bytes / stride)); }
         clock = age_steps = 0;
     }
@@ -610,6 +617,8 @@ struct expert_cache {
         const size_t before = enabled_slots();
         for (auto & e : entries) { e.enabled = true; }
         stats.enabled_bytes = multiply(entries.size(), stride);
+        keep_spares();
+        ++layout_changes;
         elastic_prefill = false;
         if (before != entries.size()) {
             ++stats.phase_grows;
@@ -802,7 +811,9 @@ struct expert_cache {
         } else {
             for (auto & e : entries) { e.enabled = true; }
             stats.enabled_bytes = capacity;
+            keep_spares();
         }
+        ++layout_changes;
         return true;
     }
     // A cache sized from the room (an automatic budget for the RAM cache itself: no unified GPU tier, uniform
@@ -816,13 +827,25 @@ struct expert_cache {
         if (layers.empty()) { return; }
         for (size_t layer_index = 0; layer_index < layers.size(); ++layer_index) {
             const auto & item = layers[layer_index];
-            const size_t wanted = std::min(item.count, target / layers.size() + (layer_index < target % layers.size()));
+            const size_t spare = std::min(device_spare, item.count);
+            const size_t wanted = std::min(item.count - spare, target / layers.size() + (layer_index < target % layers.size()));
             size_t have = 0;
             for (size_t i = item.begin; i < item.begin + item.count; ++i) { have += entries[i].enabled; }
-            for (size_t i = item.begin; i < item.begin + item.count && have < wanted; ++i) {
+            for (size_t i = item.begin + spare; i < item.begin + item.count && have < wanted; ++i) {
                 if (entries[i].enabled) { continue; }
                 entries[i].enabled = true; ++have;
                 stats.enabled_bytes = add(stats.enabled_bytes, stride);
+                ++layout_changes;
+            }
+        }
+    }
+    // The device's stand-ins (device_spare): each layer's first slot, never enabled.
+    void keep_spares() {
+        if (!device_spare || allocation == global) { return; }
+        for (const auto & l : layers) {
+            if (l.count && l.begin < entries.size() && entries[l.begin].enabled) {
+                entries[l.begin].enabled = false;
+                if (stats.enabled_bytes >= stride) { stats.enabled_bytes -= stride; }
             }
         }
     }
