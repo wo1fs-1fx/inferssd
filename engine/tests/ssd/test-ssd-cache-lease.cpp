@@ -251,6 +251,19 @@ int main() {
                     filled(5, 7) && c->stats.evictions == 2);
             for (size_t i = 1; i < 4; ++i) { c->entries[i].leases = 0; }
         }
+        {
+            // a device's mapping commits the enabled slots the cache had not committed: they count as committed, a slot a
+            // read is reserved for or one never enabled stays as it is, and one given back before counts as refaulted
+            auto c = fresh(true);
+            c->entries[5].resident = c->entries[6].resident = c->entries[7].resident = false;
+            c->entries[5].valid = c->entries[6].valid = c->entries[7].valid = false;
+            c->stats.committed_bytes = c->stats.valid_bytes = 4 * stride;
+            c->entries[6].reserved = true; c->entries[7].was_released = true;
+            for (size_t i = 0; i < slots; ++i) { c->commit_for_device(i); }
+            require(c->entries[5].resident && !c->entries[6].resident && c->entries[7].resident && !c->entries[0].resident);
+            require(c->stats.committed_bytes == 6 * stride && c->stats.refaulted_bytes == stride && !c->entries[7].was_released);
+            c->entries[6].reserved = false;
+        }
         ssd::platform::arena_release(arena, slots * stride);
     }
     ssd::platform::close_fd(fd); test_resources::remove_file(path); std::printf("CACHE_LEASE_PASS assertions=%d payload_allocated=0\n",checks); return 0;

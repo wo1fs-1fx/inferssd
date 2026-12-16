@@ -5434,7 +5434,7 @@ extern "C" bool ssd_cpu_sink_arena_layer(struct ssd_cpu_sink * sink, int32_t lay
         uint64_t * generation, int64_t spare[3]) {
     if (!sink || !base || !bytes || !generation || !spare) { return false; }
     std::lock_guard<sink_run_mutex> serial(sink->run_mutex);
-    const auto & c = sink->cache;
+    auto & c = sink->cache;
     *base = nullptr; *bytes = 0; *generation = sink->device_generation(layer);
     spare[0] = spare[1] = spare[2] = -1;
     if (!c.arena || !c.stride) { return false; }
@@ -5456,6 +5456,8 @@ extern "C" bool ssd_cpu_sink_arena_layer(struct ssd_cpu_sink * sink, int32_t lay
         size_t n = 0;
         while (first + n < l.count && c.entries[l.begin + first + n].enabled) { ++n; }
         if (!n) { return false; }
+        // the device commits the range's slots the cache has enabled but not yet committed (commit_for_device)
+        for (size_t i = l.begin + first; i < l.begin + first + n; ++i) { c.commit_for_device(i); }
         *base = c.arena + l.begin * c.stride;
         *bytes = uint64_t(first + n) * c.stride;
         if (first) {

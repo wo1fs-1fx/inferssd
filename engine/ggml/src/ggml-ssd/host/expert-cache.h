@@ -699,10 +699,17 @@ struct expert_cache {
         size_t before = enabled_slots();
         while (state == room_pressure && before) {
             const size_t slots = size_t(std::min<uint64_t>(before, ceil_div(shortage, stride)));
+            const uint64_t released = stats.released_bytes, short_before = shortage;
             const size_t after = shrink_to(before - std::max<size_t>(slots, 1), true, reason, false);
             if (after >= before) { break; }
             before = after;
             state = check_room(extra, &shortage, nullptr, full_boost);
+            // A device that maps the slots (device_spare) keeps the pages of the ones given back until it lets its
+            // mapping go (before its next graph): a round whose discards freed less than half of what they gave back
+            // ends the reclaim, rather than give back the whole cache for room that comes back a graph later.
+            const uint64_t freed = stats.released_bytes - released;
+            const uint64_t gained = short_before > shortage ? short_before - shortage : 0;
+            if (device_spare && state == room_pressure && freed && gained < freed / 2) { break; }
         }
         return state == room_ok;
     }
@@ -906,6 +913,22 @@ struct expert_cache {
                 if (stats.enabled_bytes >= stride) { stats.enabled_bytes -= stride; }
             }
         }
+    }
+    // A device that maps a layer's enabled slots (device_spare) wires every page of its range on first use, zero-filling
+    // the ones never touched: an enabled slot the cache has not committed (one it enabled for room it means to fill) is
+    // committed then. It counts as committed from the mapping, as an admission's first touch would count it, so that an
+    // admission into it asks for no room the device has taken already. A slot a read is reserved for commits on its own.
+    void commit_for_device(size_t index) {
+        if (index >= entries.size()) { return; }
+        entry & e = entries[index];
+        if (!e.enabled || e.resident || e.reserved || e.inflight) { return; }
+        if (e.was_released) {
+            stats.refaulted_bytes = add(stats.refaulted_bytes, stride);
+            e.was_released = false;
+        }
+        e.resident = true;
+        stats.committed_bytes = add(stats.committed_bytes, stride);
+        stats.peak_bytes = std::max(stats.peak_bytes, stats.committed_bytes);
     }
     // later: a later row of a decode run of several rows (the sink's prepare_rows_cache), which computes its rows after
     // all of their lookups. What its earlier rows hit stays protected and what they admitted stays reserved, and a
