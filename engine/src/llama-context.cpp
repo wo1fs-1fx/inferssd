@@ -2262,7 +2262,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         // one sequence, named by its first position. Rows of several sequences decode without the caches' sequence.
         ggml_backend_sched_synchronize(sched.get());
         const bool cache_decode = cpu_sink_cache_batch_decode &&
-            (gtype == LLM_GRAPH_TYPE_DECODER || gtype == LLM_GRAPH_TYPE_DECODER_MTP) && !res->cpu_sink_nodes.empty() &&
+            (gtype == LLM_GRAPH_TYPE_DECODER || gtype == LLM_GRAPH_TYPE_DECODER_MTP) &&
+            (!res->cpu_sink_nodes.empty() || !res->metal_resolve_nodes.empty()) &&
             ubatch.n_seqs_unq == 1 && ubatch.n_seq_id[0] == 1 && ubatch.pos[0] >= 0;
         auto * registry = backend_cpu ? ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu)) : nullptr;
         cpu_sink_runtime->begin(registry, cache_decode ? static_cast<uint64_t>(ubatch.pos[0]) : 0,
@@ -3446,7 +3447,9 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
         const char * first = nullptr;
         for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
             ggml_tensor * node = ggml_graph_node(graph, i);
-            if (llama_node_name_is_given(node->name) && decode_gpu_nodes.count(node->name) &&
+            // a custom op (the CPU sink's experts) runs on the host by design: decode may compute the same name on the
+            // GPU (SSDTEST_METAL_EXPERTS)
+            if (node->op != GGML_OP_CUSTOM && llama_node_name_is_given(node->name) && decode_gpu_nodes.count(node->name) &&
                     llama_sched_runs_on_host(sched.get(), node)) {
                 first = first ? first : node->name;
                 ++moved;
@@ -3713,7 +3716,8 @@ ggml_status llama_context::graph_compute(
 
     // The CPU threads of a graph with sink nodes are the compute participants
     // of their calls; the executor they join exists before the graph runs.
-    if (gf_res_prev && gf_res_prev->get_gf() == gf && !gf_res_prev->cpu_sink_nodes.empty()) {
+    if (gf_res_prev && gf_res_prev->get_gf() == gf &&
+            (!gf_res_prev->cpu_sink_nodes.empty() || !gf_res_prev->metal_resolve_nodes.empty())) {
         GGML_ASSERT(cpu_sink_runtime && backend_cpu);
         try {
             cpu_sink_runtime->prepare_graph(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu)));
