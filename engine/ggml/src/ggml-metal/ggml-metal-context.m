@@ -467,8 +467,14 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         return GGML_STATUS_FAILED;
     }
 
-    // number of nodes encoded by the main thread (empirically determined)
-    const int n_main = MAX(64, 0.1*gf->n_nodes);
+    // number of nodes encoded by the main thread (empirically determined); SSDTEST_METAL_FIRST_NODES (a local test
+    // build) sets it, so that a short first command buffer starts the GPU sooner while the rest is encoded
+    static int first_nodes = -1;
+    if (first_nodes < 0) {
+        const char * v = getenv("SSDTEST_METAL_FIRST_NODES");
+        first_nodes = v ? MAX(1, atoi(v)) : 0;
+    }
+    const int n_main = first_nodes ? first_nodes : MAX(64, 0.1*gf->n_nodes);
 
     // number of threads in addition to the main thread
     const int n_cb = ctx->n_cb;

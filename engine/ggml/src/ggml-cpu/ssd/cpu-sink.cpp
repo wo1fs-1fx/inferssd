@@ -728,6 +728,7 @@ struct ssd_cpu_sink {
         uint64_t spills = 0;
         sink_clock::time_point spill_since;
         uint64_t started_r[64] = {}, spill_us_r[64] = {};
+        std::vector<uint8_t> cached; // prefetch_schedule's view of the next layer's RAM cache (holds_all)
     } prefetch;
 
     // Unified memory: the ledger's floor at every point, not only at decode token boundaries (floor_watch_loop).
@@ -1596,11 +1597,13 @@ struct ssd_cpu_sink {
         // what the GPU tier holds of the next layer now: its prepare will pin those as hits
         uint8_t held[64] = {};
         vram.held(policy.layer, prefetch.hint, nhint, held);
+        // what the RAM cache holds of the next layer, in one pass over its slots (a lookup a hint walked them all)
+        cache.holds_all(policy.layer, prefetch.cached);
         std::array<ssd::place::prefetch_rank, 64> ranks;
         for (int i = 0; i < nhint; ++i) {
             const int32_t expert = prefetch.hint[i];
-            ranks[i] = ssd::place::plan_prefetch_rank(expert, held[i],
-                expert >= 0 && !held[i] && cache.holds(policy.layer, expert), i, prefetch.topk);
+            const bool cached = expert >= 0 && size_t(expert) < prefetch.cached.size() && prefetch.cached[size_t(expert)];
+            ranks[i] = ssd::place::plan_prefetch_rank(expert, held[i], !held[i] && cached, i, prefetch.topk);
             const bool novel = ranks[i].novel;
             ++prefetch.predicted_r[i];
             prefetch.novel_r[i] += novel;

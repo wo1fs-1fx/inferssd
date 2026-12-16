@@ -3727,6 +3727,16 @@ ggml_status llama_context::graph_compute(
         }
         // Decode runs on the pool's threads that the machine's other work leaves a CPU each; the others wait.
         if (!batched) { n_threads = cpu_sink_runtime->primary().decode_threads(n_threads); }
+        // A decode graph whose routed layers go to the GPU (SSDTEST_METAL_EXPERTS) computes no experts on the CPU
+        // unless a layer falls back: its CPU splits (the resolvers, the embeddings' rows) run on
+        // SSDTEST_METAL_CPU_THREADS threads (1), with no pool to wake.
+        if (!batched && gf_res_prev->cpu_sink_nodes.empty() && !gf_res_prev->metal_resolve_nodes.empty()) {
+            static const int metal_cpu_threads = [] {
+                const char * v = std::getenv("SSDTEST_METAL_CPU_THREADS");
+                return v ? std::max(1, std::atoi(v)) : 1;
+            }();
+            n_threads = std::min(n_threads, metal_cpu_threads);
+        }
     }
 
     // set the number of threads for all the backends

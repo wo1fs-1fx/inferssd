@@ -1184,6 +1184,22 @@ struct expert_cache {
     }
     // Whether the layer's slots hold the expert or a read of it is on its way. Changes nothing: the next-layer
     // prefetch's statistics ask it for every rank of a hint, read or not.
+    // holds() for every expert of a layer at once, one pass over its slots: out[expert] is 1 where holds() would be
+    // true (out sized to the layer's experts, layer_experts).
+    void holds_all(int32_t layer_id, std::vector<uint8_t> & out) const {
+        out.assign(size_t(std::max(layer_experts, 0)), 0);
+        if (!active || !arena) { return; }
+        const auto found = std::find_if(layers.begin(), layers.end(), [&](const layer & l) { return l.id == layer_id; });
+        if (found == layers.end()) { return; }
+        const size_t layer_index = size_t(found - layers.begin());
+        for (size_t i = found->begin; i < found->begin + found->count; ++i) {
+            const auto & e = entries[i];
+            if (e.enabled && (e.valid || e.reserved || e.inflight) && e.layer_index == layer_index && e.id >= 0 &&
+                    size_t(e.id) < out.size()) {
+                out[size_t(e.id)] = 1;
+            }
+        }
+    }
     bool holds(int32_t layer_id, int32_t expert) const {
         if (!active || !arena) { return false; }
         const auto found = std::find_if(layers.begin(), layers.end(), [&](const layer & l) { return l.id == layer_id; });
