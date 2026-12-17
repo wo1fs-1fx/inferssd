@@ -110,6 +110,9 @@ struct ggml_metal {
     } gated[GGML_METAL_GATED_RECORDINGS];
     uint64_t gated_clock;
     uint64_t gated_steps, gated_records, gated_stops, gated_runs;
+    // where the stops fall: steps by how many stops they had (0, 1, 2, 3, 4, 5-8, 9-16, 17 and more), and stops at the
+    // layer after the step's last stop, or within 4 layers of it
+    uint64_t gated_stop_hist[8], gated_stops_adjacent, gated_stops_within4;
 };
 
 ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
@@ -224,6 +227,13 @@ void ggml_metal_free(ggml_metal_t ctx) {
         fprintf(stderr, "[ssd_metal_gate] steps=%llu recorded=%llu stops=%llu command_buffers=%llu\n",
             (unsigned long long) ctx->gated_steps, (unsigned long long) ctx->gated_records,
             (unsigned long long) ctx->gated_stops, (unsigned long long) ctx->gated_runs);
+        fprintf(stderr, "[ssd_metal_gate] steps by stops 0=%llu 1=%llu 2=%llu 3=%llu 4=%llu 5-8=%llu 9-16=%llu 17+=%llu; "
+            "stops at the layer after the last=%llu within 4 layers=%llu\n",
+            (unsigned long long) ctx->gated_stop_hist[0], (unsigned long long) ctx->gated_stop_hist[1],
+            (unsigned long long) ctx->gated_stop_hist[2], (unsigned long long) ctx->gated_stop_hist[3],
+            (unsigned long long) ctx->gated_stop_hist[4], (unsigned long long) ctx->gated_stop_hist[5],
+            (unsigned long long) ctx->gated_stop_hist[6], (unsigned long long) ctx->gated_stop_hist[7],
+            (unsigned long long) ctx->gated_stops_adjacent, (unsigned long long) ctx->gated_stops_within4);
     }
     for (int i = 0; i < GGML_METAL_GATED_RECORDINGS; ++i) {
         if (ctx->gated[i].enc) {
@@ -577,7 +587,7 @@ static enum ggml_status ggml_metal_graph_compute_gated(ggml_metal_t ctx, struct 
 
     ggml_metal_encoder_t enc = ctx->gated[slot].enc;
     id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
-    int first = 0;
+    int first = 0, stops = 0, last_layer = -100;
     for (;;) {
         id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
         ggml_metal_encoder_run(enc, cmd_buf, first);
@@ -594,6 +604,8 @@ static enum ggml_status ggml_metal_graph_compute_gated(ggml_metal_t ctx, struct 
         }
         const int stop = ggml_metal_encoder_stopped(enc);
         if (stop < 0) {
+            const int bucket = stops < 5 ? stops : stops <= 8 ? 5 : stops <= 16 ? 6 : 7;
+            ctx->gated_stop_hist[bucket]++;
             break;
         }
         const int node = ggml_metal_encoder_range_gate(enc, stop);
@@ -609,6 +621,14 @@ static enum ggml_status ggml_metal_graph_compute_gated(ggml_metal_t ctx, struct 
         memcpy(&p, gate->op_params, sizeof(p));
         p.fun(gate, 0, 1, p.userdata);
         ctx->gated_stops++;
+        {
+            const struct ggml_ssd_gate_info * info = (const struct ggml_ssd_gate_info *) p.userdata;
+            const int layer = info->layer;
+            if (layer == last_layer + 1) { ctx->gated_stops_adjacent++; }
+            if (layer > last_layer && layer - last_layer <= 4) { ctx->gated_stops_within4++; }
+            last_layer = layer;
+            stops++;
+        }
         first = stop + 1;
     }
     return GGML_STATUS_SUCCESS;
