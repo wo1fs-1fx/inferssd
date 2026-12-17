@@ -696,17 +696,31 @@ struct llama_ssd_executor_group {
         std::lock_guard<std::mutex> lock(primary().mutex);
         return metal->holds();
     }
-    // Before a prompt pass, once the last graph has finished: every import released (llama_ssd_metal_experts::release).
+    // Before a prompt pass, once the last graph has finished: every import released (llama_ssd_metal_experts::release),
+    // the lookup's preload reads in first.
     void metal_release() {
         if (!metal || metal->failed || executors.empty()) { return; }
         std::lock_guard<std::mutex> lock(primary().mutex);
+        metal_preload_finish(primary());
         metal->release();
+    }
+    // The lookup's preload reads still running from the last step's stops, waited for and published (the tables made
+    // next see them).
+    static void metal_preload_finish(llama_ssd_cpu_sink_runtime & runtime) {
+        if (!runtime.sink || !runtime.device_preload_end) { return; }
+        int32_t layers[64];
+        int n_layers = 0, published = 0;
+        char perror[512] = {};
+        if (!runtime.device_preload_end(runtime.sink, 1, layers, 64, &n_layers, &published, perror, sizeof(perror))) {
+            GGML_ABORT("CPU sink could not finish the preload: %s", perror);
+        }
     }
     // Before a graph is built or reused: the imports, at the sink's current generation (0 without the GPU path).
     uint64_t metal_refresh() {
         auto * m = metal_experts();
         if (!m || executors.empty()) { return 0; }
         std::lock_guard<std::mutex> lock(primary().mutex);
+        if (llama_ssd_metal_gate_preload_wanted()) { metal_preload_finish(primary()); }
         const uint64_t imports = m->refresh(primary());
         if (llama_ssd_metal_gate_wanted()) { m->refresh_tables(primary()); }
         return imports;
@@ -1060,12 +1074,25 @@ inline void llama_ssd_metal_resolve_compute(ggml_tensor * dst, int ith, int nth,
         }
         runtime.prefetch_hint(runtime.sink, node.layer + 1, merged, n);
     }
-    // A gate's stop: the next layer's predicted experts (src[7], every row's likeliest first) the cache does not hold
-    // are read into its slots beside this layer's own reads; once both are in, that layer's table is made again, so that
-    // its gate finds them instead of stopping the step again (llama_ssd_metal_gate_preload_wanted).
+    // A gate's stop (llama_ssd_metal_gate_preload_wanted): first the preload reads earlier stops left running land and
+    // go into their layers' tables; then the next layer's predicted experts (src[7], every row's likeliest first) the
+    // cache does not hold get slots of that layer and their reads start, to run on beside this layer's own reads and
+    // the GPU's next layers. Those in by the time this layer is resolved go into the next layer's table at once, so that
+    // its gate finds them instead of stopping the step again; the rest land at the next stop or before the next step's
+    // tables. The next layer's table is made again in any case, as its slots' evicted experts must not be in it.
     int preloading = 0;
-    if (const ggml_tensor * hint = node.gated && node.metal ? dst->src[7] : nullptr;
-            hint && runtime.device_preload_begin && runtime.device_preload_end) {
+    const bool preload_on = node.gated && node.metal && dst->src[7] && runtime.device_preload_begin && runtime.device_preload_end;
+    auto preload_tables = [&](int wait) {
+        int32_t layers[64];
+        int n_layers = 0, published = 0;
+        char perror[512] = {};
+        if (!runtime.device_preload_end(runtime.sink, wait, layers, 64, &n_layers, &published, perror, sizeof(perror))) {
+            GGML_ABORT("CPU sink layer=%d could not finish the preload: %s", node.layer, perror);
+        }
+        for (int i = 0; i < n_layers; ++i) { node.metal->refresh_table(runtime, layers[i]); }
+    };
+    if (preload_on) { preload_tables(1); }
+    if (const ggml_tensor * hint = preload_on ? dst->src[7] : nullptr; hint) {
         GGML_ASSERT((hint->type == GGML_TYPE_I32 || hint->type == GGML_TYPE_F32) && ggml_is_contiguous(hint) &&
             ggml_nelements(hint) % ntokens == 0);
         const int per_row = static_cast<int>(ggml_nelements(hint) / ntokens);
@@ -1121,12 +1148,8 @@ inline void llama_ssd_metal_resolve_compute(ggml_tensor * dst, int ith, int nth,
             node.layer, error, stats.read_errors);
     }
     if (preloading) {
-        int published = 0;
-        char perror[512] = {};
-        if (!runtime.device_preload_end(runtime.sink, &published, perror, sizeof(perror))) {
-            GGML_ABORT("CPU sink layer=%d could not preload the next layer's experts: %s", node.layer, perror);
-        }
-        if (published) { node.metal->refresh_table(runtime, node.layer + 1); }
+        preload_tables(0);
+        node.metal->refresh_table(runtime, node.layer + 1);
     }
     runtime.calls++;
     runtime.read_requests += stats.read_requests;

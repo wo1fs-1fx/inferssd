@@ -236,13 +236,17 @@ GGML_BACKEND_API bool ssd_cpu_sink_device_table(struct ssd_cpu_sink * sink, int3
 GGML_BACKEND_API void ssd_cpu_sink_device_touch(struct ssd_cpu_sink * sink, int32_t layer, const int32_t * ids, int n);
 // The GPU lookup's preload at a stop, the GPU idle: layer `layer`'s predicted experts (ids, likeliest first) the RAM
 // cache neither holds nor reads get slots of that layer (a free one first, else the coldest; none of the predicted ones
-// a victim; 16 at most), and their reads start (*started: how many), to run beside the stopped layer's own resolve;
-// _end waits for them and publishes them as prefetched entries (*published: how many landed), after which the layer's
-// table (ssd_cpu_sink_device_table) finds them. False with error on a failure, the reserved slots given back empty.
+// a victim; 16 at most; the slots' experts evicted, so the caller takes them out of that layer's table before the GPU
+// goes on), and their reads start (*started: how many). They go on in the background. _end publishes the experts whose
+// reads are in (with wait: all of them, waiting for the rest) as prefetched entries, which the layer's table
+// (ssd_cpu_sink_device_table) then finds; `layers` gets the layers that got entries (n_layers of them, max_layers at
+// most). A slot being read is never in a table: it is published or given back empty first. Anything else that holds
+// the run lock and changes the cache waits for the reads first. False with error on a failure, the reserved slots given
+// back empty.
 GGML_BACKEND_API bool ssd_cpu_sink_device_preload_begin(struct ssd_cpu_sink * sink, int32_t layer, const int32_t * ids,
         int n, int * started, char * error, size_t error_size);
-GGML_BACKEND_API bool ssd_cpu_sink_device_preload_end(struct ssd_cpu_sink * sink, int * published, char * error,
-        size_t error_size);
+GGML_BACKEND_API bool ssd_cpu_sink_device_preload_end(struct ssd_cpu_sink * sink, int wait, int32_t * layers,
+        int max_layers, int * n_layers, int * published, char * error, size_t error_size);
 
 GGML_BACKEND_API bool ssd_cpu_sink_run_rows(
         struct ssd_cpu_sink * sink, int32_t layer, const float * input,
