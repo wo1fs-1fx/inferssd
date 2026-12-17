@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ggml-cpu/ssd/cpu-sink.h"
+#include "ggml-backend-impl.h" // ggml_ssdtl_add: the SSDTEST timeline's marks in a resolver's steps
 #include "cpu-prefill.h"
 #include "ggml-ssd/settings/settings.h"
 #include "ggml-ssd/telemetry/telemetry.h"
@@ -902,8 +903,13 @@ inline void llama_ssd_metal_resolve_compute(ggml_tensor * dst, int ith, int nth,
         runtime.cpu_api->call_join(runtime.sink, ith, nth);
         return;
     }
+    // SSDTEST timeline marks (kind SINK, phases 20-23): the resolver's entry, its call opened, the hint handed over,
+    // the sink about to resolve, so a resolver split's time before the sink's own steps can be told apart
+    const bool ssdtl = ggml_ssdtl_on() == 1;
+    if (ssdtl) { ggml_ssdtl_add(GGML_SSDTL_SINK, node.layer, 20, 0, 0, 0); }
     const llama_ssd_cpu_sink_call call(runtime, nth);
     std::lock_guard<std::mutex> lock(runtime.mutex);
+    if (ssdtl) { ggml_ssdtl_add(GGML_SSDTL_SINK, node.layer, 21, 0, 0, 0); }
     const int64_t latent = runtime.layout.abi()->latent;
     const ggml_tensor * input = dst->src[0];
     const ggml_tensor * ids = dst->src[1];
@@ -932,6 +938,7 @@ inline void llama_ssd_metal_resolve_compute(ggml_tensor * dst, int ith, int nth,
         }
         runtime.prefetch_hint(runtime.sink, node.layer + 1, merged, n);
     }
+    if (ssdtl) { ggml_ssdtl_add(GGML_SSDTL_SINK, node.layer, 22, 0, 0, 0); }
     llama_ssd_metal_layer & l = *node.state;
     ssd_cpu_sink_device device = {};
     device.base = l.base;
@@ -943,6 +950,7 @@ inline void llama_ssd_metal_resolve_compute(ggml_tensor * dst, int ith, int nth,
     device.weights = static_cast<float *>(l.weights->data);
     ssd_cpu_sink_stats stats = {};
     char error[512] = {};
+    if (ssdtl) { ggml_ssdtl_add(GGML_SSDTL_SINK, node.layer, 23, 0, 0, 0); }
     const bool ok = runtime.resolve_rows(runtime.sink, node.layer, static_cast<const float *>(input->data),
         static_cast<const int32_t *>(ids->data), static_cast<const float *>(weights->data), nslots, ntokens,
         &node.activation, &device, static_cast<float *>(l.cpu_part->data), &stats, error, sizeof(error));

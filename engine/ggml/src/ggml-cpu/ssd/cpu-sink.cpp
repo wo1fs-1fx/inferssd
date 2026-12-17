@@ -694,6 +694,7 @@ struct ssd_cpu_sink {
         int32_t hint[64] = {}; // the predicted experts of layer hint_layer, best first, for the coming run
         int hint_n = 0;
         int32_t hint_layer = -1;
+        uint64_t hint_seq = 0; // counts the hints handed over (ssd_cpu_sink_prefetch_hint): a deferred plan's own
         std::mutex mutex;
         std::condition_variable cv;
         std::vector<std::unique_ptr<prefetch_job>> jobs; // unfinished jobs; a reader holds one only while it reads
@@ -757,6 +758,23 @@ struct ssd_cpu_sink {
         uint64_t started_r[64] = {}, spill_us_r[64] = {};
         std::vector<uint8_t> cached; // prefetch_schedule's view of the next layer's RAM cache (holds_all)
     } prefetch;
+
+    // Where a GPU maps the RAM cache (SSDTEST_METAL_EXPERTS), a device run plans the next layer's prefetch on a thread
+    // of its own once it has returned its routes, rather than before, so that the GPU, which waits for the routes, does
+    // not wait for the plan too (about 60 us a layer). The plan takes the run lock, as every entry does, and is dropped
+    // if a later hint has replaced the one it is for (the next run came first): planning then would consume that hint.
+    // SSDTEST_METAL_PLAN_ASYNC=0 (a local test build) plans before the routes, as before; =1 also without the GPU.
+    struct planner_state {
+        std::thread thread;
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool stop = false, pending = false, demand = false;
+        int index = -1;
+        uint64_t seq = 0;
+        uint64_t planned = 0, dropped = 0, replaced = 0;
+    } planner;
+    bool plan_async = false;
+    struct { bool set = false, demand = false; int index = -1; uint64_t seq = 0; } deferred_plan;
 
     // Unified memory: the ledger's floor at every point, not only at decode token boundaries (floor_watch_loop).
     std::mutex watch_mutex;
@@ -1478,6 +1496,66 @@ struct ssd_cpu_sink {
             });
             sink_pin(prefetch.readers.back(), io_cpus);
         }
+        const char * async = std::getenv("SSDTEST_METAL_PLAN_ASYNC");
+        if (async ? std::atoi(async) > 0 : sink_gpu_maps_cache()) {
+            plan_async = true;
+            planner.thread = std::thread([this] { planner_loop(); });
+            std::fprintf(stderr, "[ssd_cpu_sink_prefetch] plan_async=1: a device run plans after its routes\n");
+        }
+    }
+    // Hands a device run's deferred plan to the planner (the run lock still held: the planner takes it next).
+    void planner_post() {
+        if (!deferred_plan.set) { return; }
+        deferred_plan.set = false;
+        {
+            std::lock_guard<std::mutex> lock(planner.mutex);
+            planner.replaced += planner.pending;
+            planner.pending = true;
+            planner.index = deferred_plan.index;
+            planner.demand = deferred_plan.demand;
+            planner.seq = deferred_plan.seq;
+        }
+        planner.cv.notify_one();
+    }
+    void planner_loop() {
+        (void) ssd::platform::set_thread_role(ssd::platform::thread_role::io);
+        std::unique_lock<std::mutex> lock(planner.mutex);
+        for (;;) {
+            planner.cv.wait(lock, [&] { return planner.stop || planner.pending; });
+            if (planner.stop) { return; }
+            const int index = planner.index;
+            const bool demand = planner.demand;
+            const uint64_t seq = planner.seq;
+            planner.pending = false;
+            lock.unlock();
+            {
+                std::lock_guard<sink_run_mutex> serial(run_mutex);
+                // the hint this plan is for is still the one handed over last: no run came first
+                if (prefetch.hint_seq == seq) {
+                    try {
+                        prefetch_schedule(index, demand);
+                        ++planner.planned;
+                    } catch (const std::exception & e) {
+                        std::fprintf(stderr, "[ssd_cpu_sink_prefetch] deferred plan failed: %s\n", e.what());
+                    }
+                } else {
+                    ++planner.dropped;
+                }
+            }
+            lock.lock();
+        }
+    }
+    void planner_stop() {
+        if (!planner.thread.joinable()) { return; }
+        {
+            std::lock_guard<std::mutex> lock(planner.mutex);
+            planner.stop = true;
+        }
+        planner.cv.notify_all();
+        planner.thread.join();
+        std::fprintf(stderr, "[ssd_cpu_sink_prefetch] planner planned=%llu dropped=%llu replaced=%llu\n",
+                (unsigned long long) planner.planned, (unsigned long long) planner.dropped,
+                (unsigned long long) planner.replaced);
     }
     void prefetch_stop() {
         {
@@ -1897,6 +1975,7 @@ struct ssd_cpu_sink {
             std::fprintf(stderr, "[ssd_cpu_sink] destroyed inside an open call; aborting\n");
             std::abort();
         }
+        planner_stop(); // it takes the run lock and plans into the cache and the readers' queue
         cache.ledger.client->clear_reclaimer(); // before anything a reclaim on another thread uses
         end_decode_run();
         prefetch_stop();
@@ -4905,6 +4984,7 @@ extern "C" void ssd_cpu_sink_prefetch_hint(struct ssd_cpu_sink * sink, int32_t l
     sink->prefetch.hint_n = std::min(n, 64);
     std::copy(experts, experts + sink->prefetch.hint_n, sink->prefetch.hint);
     sink->prefetch.hint_layer = layer;
+    ++sink->prefetch.hint_seq;
 }
 
 extern "C" void ssd_cpu_sink_prefill_hint(struct ssd_cpu_sink * sink, int32_t layer, const int32_t * experts,
@@ -5200,11 +5280,21 @@ static bool sink_run_decode(
             const bool part = split && taken && !whole && sink->ready_first && sink->nonblocking_down_sched;
             if (whole || part) {
                 // The device computes the layer from the arena (whole), or all of it the arena holds in its range with the
-                // CPU computing the rest (part): the reads, the next layer's prefetch, then the routes.
+                // CPU computing the rest (part): the reads, the next layer's prefetch, then the routes. With plan_async
+                // the prefetch is planned on the planner thread once the routes are returned (planner_post).
+                if (ssdtl) { ggml_ssdtl_add(GGML_SSDTL_SINK, layer, 30, int32_t(taken), 0, 0); }
                 sink->output = output;
                 sink->plan.start = sink_clock::now();
                 sink->io_begin_decode();
-                sink->prefetch_schedule(index, !sink->io_requests.empty());
+                if (ssdtl) { ggml_ssdtl_add(GGML_SSDTL_SINK, layer, 31, int32_t(sink->io_requests.size()), 0, 0); }
+                if (sink->plan_async) {
+                    sink->deferred_plan.set = true;
+                    sink->deferred_plan.index = index;
+                    sink->deferred_plan.demand = !sink->io_requests.empty();
+                    sink->deferred_plan.seq = sink->prefetch.hint_seq;
+                } else {
+                    sink->prefetch_schedule(index, !sink->io_requests.empty());
+                }
                 if (ssdtl) { ggml_ssdtl_add(GGML_SSDTL_SINK, layer, 4, 0, 0, 0); }
                 if (whole) { sink->device_run(nslots, ntokens, ids, weights, *device, output); }
                 else { sink->device_mixed_run(nslots, ntokens, ids, weights, input, *device, output); }
@@ -5220,6 +5310,7 @@ static bool sink_run_decode(
                 sink->print_observation(true);
                 const auto published = sink->publish_observation(true);
                 if (ssdtl) { ggml_ssdtl_add(GGML_SSDTL_SINK, layer, 8, whole ? 1 : 2, 0, 0); }
+                sink->planner_post(); // after the routes: the planner takes the run lock once this run lets it go
                 if (!published) { sink_error(error, error_size, published.error.c_str()); return false; }
                 return true;
             }

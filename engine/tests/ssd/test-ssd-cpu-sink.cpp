@@ -4759,6 +4759,56 @@ static void rows_tests(fixture_inputs & inputs, int threads, int depth) {
         std::printf("case=rows_device whole=%d part=%d of %zu status=PASS\n", whole.on_device, part.on_device,
             step.ids.size());
     }
+    // A device run plans the next layer's prefetch on the planner thread once it has returned its routes
+    // (SSDTEST_METAL_EXPERTS turns that on): the next layer's hinted experts are in the RAM cache, read ahead, when its
+    // run comes, as they are when the run plans first (SSDTEST_METAL_PLAN_ASYNC=0), and that run reads none of them.
+    for (const char * async : { "0", "1" }) {
+        ::setenv("SSDTEST_METAL_EXPERTS", "1", 1);
+        ::setenv("SSDTEST_METAL_PLAN_ASYNC", async, 1);
+        scoped_fixture_input policy(inputs, "cache_policy", "lru");
+        scoped_fixture_input prefetch(inputs, "prefetch_depth", "4");
+        auto sink = make_sink(inputs, f, threads, depth);
+        ::unsetenv("SSDTEST_METAL_EXPERTS");
+        ::unsetenv("SSDTEST_METAL_PLAN_ASYNC");
+        configure_cache(sink.get(), 12 * unit, { 1, 2 }, 6);
+        const ssd_cpu_sink_activation swiglu = { SSD_CPU_SINK_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f, nullptr, 0.0f };
+        ssd_cpu_sink_stats stats = {};
+        uint64_t token = 1;
+        // the arena's ranges exist once each layer has run (as at a decode's first token)
+        begin_cache(sink.get(), 47, token++);
+        run_rows_step(inputs, f, sink.get(), make_rows(1, 2, { 1, 2 }), rows_input(f, 1, 80), true, swiglu, stats);
+        begin_cache(sink.get(), 47, token++);
+        run_rows_step(inputs, f, sink.get(), make_rows(2, 2, { 10, 11 }), rows_input(f, 1, 81), true, swiglu, stats);
+        auto device_run = [&](const rows_step & s, int salt) {
+            const char * base = nullptr; uint64_t bytes = 0, generation = 0; int64_t spare[3] = {};
+            require(ssd_cpu_sink_arena_layer(sink.get(), s.layer, &base, &bytes, &generation, spare) && base && bytes,
+                "device_plan: the arena has no range");
+            const auto input = rows_input(f, s.rows(), salt);
+            std::vector<float> output(size_t(s.rows()) * size_t(f.latent), -7.0f), weights(s.ids.size(), -7.0f);
+            std::vector<int32_t> offsets(3 * s.ids.size(), -7);
+            ssd_cpu_sink_device device = {};
+            device.base = base; device.bytes = bytes; device.generation = generation; device.align = 32;
+            for (int role = 0; role < 3; ++role) { device.spare[role] = spare[role]; }
+            device.offsets = offsets.data(); device.weights = weights.data();
+            char error[512] = {};
+            stats = {};
+            require(ssd_cpu_sink_resolve_rows(sink.get(), s.layer, input.data(), s.ids.data(), s.weights.data(), s.nslots,
+                s.rows(), &swiglu, &device, output.data(), &stats, error, sizeof(error)), std::string("device_plan: ") + error);
+        };
+        begin_cache(sink.get(), 47, token++);
+        // two new experts: the layer's six slots (one the stand-in) hold them beside the two it has
+        const int32_t hint[] = { 12, 13 };
+        ssd_cpu_sink_prefetch_hint(sink.get(), 2, hint, 2);
+        device_run(make_rows(1, 2, { 1, 2 }), 82);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100)); // the plan, then its reads, land
+        device_run(make_rows(2, 2, { 12, 13 }), 83);
+        require(stats.cache_misses == 0 && stats.cache_hits == 2 && stats.read_requests == 0,
+            std::string("device_plan: the next layer's hinted experts were not read ahead (plan_async=") + async +
+            "): hits " + std::to_string(stats.cache_hits) + " misses " + std::to_string(stats.cache_misses) +
+            " reads " + std::to_string(stats.read_requests));
+        std::printf("case=rows_device_plan plan_async=%s hits=%llu status=PASS\n", async,
+            (unsigned long long) stats.cache_hits);
+    }
 #endif
     std::printf("CPU_SINK_ROWS_OK threads=%d ring_experts=%d\n", threads, depth);
 }
