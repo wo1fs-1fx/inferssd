@@ -341,10 +341,11 @@ struct expert_cache {
         if ((elastic || partial_reclaim) && !layer_quotas.empty()) {
             throw std::runtime_error("cache reclaim cannot use explicit layer quotas");
         }
-        std::fprintf(stderr, "[ssd_host_ledger] unified=%d reserve=%llu margin=%llu explicit_reserve=%llu reclaimable_file=%d cgroup=%s\n",
+        std::fprintf(stderr, "[ssd_host_ledger] unified=%d reserve=%llu margin=%llu explicit_reserve=%llu reclaimable_file=%d cgroup=%s envelope=%llu default_envelope=%llu\n",
                 int(ledger.state().unified), (unsigned long long) ledger.state().reserve, (unsigned long long) ledger.state().margin,
                 (unsigned long long) ledger.state().explicit_reserve, int(ledger.state().reclaimable_file),
-                ledger.state().cgroup.empty() ? "-" : ledger.state().cgroup.c_str());
+                ledger.state().cgroup.empty() ? "-" : ledger.state().cgroup.c_str(),
+                (unsigned long long) ledger.state().envelope, (unsigned long long) ledger.state().default_envelope);
     }
     ~expert_cache() { release(); }
     void release() {
@@ -771,12 +772,16 @@ struct expert_cache {
                     : (state == room_ok ? surplus : 0);
             const auto & r = last_room;
             // binding: the term that sizes the cache, or the short one when the room is already taken
-            std::fprintf(stderr, "[ssd_cpu_sink_cache] auto_budget=%llu unified=%d tier=%d slot_bytes=%zu cgroup_surplus=%llu system_surplus=%llu available=%llu floor=%llu binding=%s\n",
+            // envelope: the one that leaves the least (macOS, Windows), its limit and the process's memory now, which
+            // holds what the run has allocated before the cache (its weights on the GPU, the KV cache so far)
+            std::fprintf(stderr, "[ssd_cpu_sink_cache] auto_budget=%llu unified=%d tier=%d slot_bytes=%zu cgroup_surplus=%llu system_surplus=%llu available=%llu floor=%llu binding=%s envelope=%s envelope_limit=%llu in_use=%llu\n",
                     (unsigned long long) budget, int(ledger.state().unified), int(tier_caches), next_stride,
                     (unsigned long long) (r.cgroup == room_unreadable ? 0 : r.cgroup_surplus), (unsigned long long) r.system_surplus,
                     (unsigned long long) r.available, (unsigned long long) r.floor,
                     state == room_unreadable ? "unreadable" : state == room_pressure ? binding_term(r) :
-                    !r.system || r.cgroup_surplus <= r.system_surplus ? "cgroup" : "system");
+                    !r.system || r.cgroup_surplus <= r.system_surplus ? "cgroup" : "system",
+                    r.envelope_source ? r.envelope_source : "-", (unsigned long long) r.envelope_limit,
+                    (unsigned long long) r.envelope_used);
         }
         // The slots the cache may ever hold: every expert of every layer up to the per-layer quota. A cache sized
         // from the room (room_sized) keeps that many slots' metadata and address space, holds `fits` of them now and

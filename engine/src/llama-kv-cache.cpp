@@ -320,7 +320,10 @@ llama_kv_cache::llama_kv_cache(
                 ggml_type_name(type_k), (float)memory_size_k / (1024.0f * 1024.0f),
                 ggml_type_name(type_v), (float)memory_size_v / (1024.0f * 1024.0f));
         if (grows) {
-            LLAMA_LOG_INFO("%s: cells allocated as used, %u at a time, up to %u\n", __func__, n_grow, kv_size);
+            // every cell holds the same bytes, so the whole window's size is the first cells' scaled up
+            const double full = n_cells ? double(memory_size_k + memory_size_v) * double(kv_size) / double(n_cells) : 0.0;
+            LLAMA_LOG_INFO("%s: cells allocated as used, %u at a time, up to %u (%.2f MiB when full)\n", __func__, n_grow,
+                    kv_size, full / (1024.0 * 1024.0));
         }
     }
 

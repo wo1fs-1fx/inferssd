@@ -23,6 +23,10 @@ struct client_config {
     // host.budget_mib in bytes: the macOS/Windows envelope against process memory; 0 leaves the machine's memory.
     // Linux ignores it: its envelope is the cgroup's memory.max.
     uint64_t budget_bytes = 0;
+    // The default envelope (room.h, default_envelope) where host.budget_mib is not set and a GPU maps the RAM cache in
+    // place: the caches stay within it as within host.budget_mib, but an allocation the run needs is bounded by the
+    // machine's memory alone. An explicit budget of any client replaces it. 0: none. Linux ignores it.
+    uint64_t default_budget_bytes = 0;
 };
 
 // What the arbiter may ask of a context's expert caches before it refuses an
@@ -57,6 +61,8 @@ struct snapshot {
     uint64_t prefill_pages = 0, all_prefill_pages = 0, pending_bytes = 0, device_held = 0, all_device_held = 0;
     uint64_t file_reserve = 0, refaults = 0, file_updates = 0;
     uint64_t granted = 0, margin_updates = 0, overlap_skips = 0;
+    // macOS and Windows: host.budget_mib's envelope and the default envelope in force (0 for none); Linux: 0.
+    uint64_t envelope = 0, default_envelope = 0;
     std::string cgroup;
 };
 

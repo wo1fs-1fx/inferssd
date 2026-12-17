@@ -19,6 +19,17 @@ namespace ssd { namespace host {
 
 inline uint64_t add(uint64_t a, uint64_t b) noexcept { return b > UINT64_MAX - a ? UINT64_MAX : a + b; }
 
+// The default envelope where host.budget_mib is not set and a GPU maps the RAM cache in place (unified memory: the
+// GPU holds the cache's pages, so the OS can neither compress nor page them while the engine runs): the machine's
+// memory less what the OS and other programs keep, half of it and at least 6 GiB. It sizes the caches as
+// host.budget_mib would and never refuses an allocation the run needs, which the machine's memory still bounds. On a
+// 96 GiB Mac it is 48 GiB; on 36 GiB 18 GiB; on 24 GiB 12 GiB.
+constexpr uint64_t default_envelope_keep_min = 6ull << 30;
+inline uint64_t default_envelope(uint64_t machine) noexcept {
+    const uint64_t keep = std::max<uint64_t>(machine / 2, default_envelope_keep_min);
+    return machine > keep ? machine - keep : 0;
+}
+
 enum room_state { room_ok, room_pressure, room_unreadable };
 
 struct room {
@@ -26,6 +37,10 @@ struct room {
     // arbiter and the RAM cache refuse to admit under an unreadable envelope themselves.
     room_state cgroup = room_unreadable;
     uint64_t cgroup_shortage = 0, cgroup_surplus = 0;
+    // The envelope that leaves the least (macOS and Windows: "budget", "default", "machine", a job's), its limit and
+    // the process's use against it; null and 0 where the ledger does not name one (Linux).
+    const char * envelope_source = nullptr;
+    uint64_t envelope_limit = 0, envelope_used = 0;
     bool system = false; // the available memory was read
     // available: what a new allocation may take, less boost_headroom when measured at the full watermark boost
     uint64_t available = 0, floor = 0, system_shortage = 0, system_surplus = 0, boost_headroom = 0;

@@ -207,7 +207,7 @@
             "default": 512
         },
         "host.budget_mib": {
-            "description": "Host memory envelope in MiB against this process's own memory; zero leaves the machine's physical memory",
+            "description": "Host memory envelope in MiB against this process's own memory; zero leaves the machine's physical memory, or where a GPU maps the RAM cache in place half of it, which then holds the caches only",
             "kind": "integer",
             "unit": "MiB",
             "producer": "plan",

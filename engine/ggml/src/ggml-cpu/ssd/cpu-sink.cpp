@@ -11,6 +11,9 @@
 #include "ggml-ssd/host/page-lock.h"
 #include "ggml-ssd/host/arbiter.h"
 #include "ggml-ssd/host/expert-cache.h"
+#if defined(__APPLE__)
+#include "ggml-ssd/host/ledger-native.h" // the machine's memory, for the default envelope
+#endif
 #include "ggml-ssd/gpu/vram-tier-api.h"
 #include "ggml-ssd/io/read-ring.h"
 #include "ggml-ssd/platform/file.h"
@@ -314,6 +317,12 @@ static bool sink_unified_memory(const sink_configuration & value) {
     return value.has_gpu && value.gpu.device_is_unified(value.gpu_device);
 }
 
+// A GPU that reads the RAM cache in place (SSDTEST_METAL_EXPERTS, a local test build): it holds the pages it maps.
+static bool sink_gpu_maps_cache() {
+    const char * v = std::getenv("SSDTEST_METAL_EXPERTS");
+    return v && std::atoi(v) > 0;
+}
+
 static void sink_copy_services(sink_configuration & value, const ssd::runtime_services * services) {
     if (!services) { return; }
     value.host = services->host;
@@ -354,6 +363,24 @@ static ssd::host::client_config sink_host_configuration(const sink_configuration
     config.explicit_reserve_bytes = config.unified ? uint64_t(reserve ? *reserve : 0) << 20 : 0;
     config.reclaimable_file = value.policy.cache_reclaimable_file;
     if (const auto * budget = value.settings.integer("host.budget_mib")) { config.budget_bytes = uint64_t(*budget) << 20; }
+#if defined(__APPLE__)
+    // Without host.budget_mib, a GPU that maps the RAM cache in place holds its pages, which macOS can then neither
+    // compress nor page out for other programs: the caches keep within the default envelope (room.h) rather than the
+    // machine's memory, and give it back as the run's own memory grows.
+    uint64_t machine = 0;
+    if (!config.budget_bytes && config.unified && sink_gpu_maps_cache() && ssd::host::native::physical(machine)) {
+        config.default_budget_bytes = ssd::host::default_envelope(machine);
+        static std::once_flag said;
+        std::call_once(said, [&] {
+            std::fprintf(stderr, "[ssd_host_budget] default_mib=%llu machine_mib=%llu kept_mib=%llu source=default "
+                    "(the GPU holds the RAM cache's pages: the caches keep within half the machine's memory, at least "
+                    "%llu MiB of it left to macOS and other programs; host.budget_mib sets another)\n",
+                    (unsigned long long) (config.default_budget_bytes >> 20), (unsigned long long) (machine >> 20),
+                    (unsigned long long) ((machine - config.default_budget_bytes) >> 20),
+                    (unsigned long long) (ssd::host::default_envelope_keep_min >> 20));
+        });
+    }
+#endif
     return config;
 }
 // Production borrows L3's context registration. Only the explicit legacy/test
@@ -1357,7 +1384,7 @@ struct ssd_cpu_sink {
         }
         cache.before_discard = [](void * p, size_t first, size_t count) { static_cast<ssd_cpu_sink *>(p)->host_unlock(first, count); };
         // SSDTEST_METAL_EXPERTS (a local test build): each layer's first slot is the GPU's stand-in (ssd_cpu_sink_device)
-        if (const char * v = std::getenv("SSDTEST_METAL_EXPERTS"); v && std::atoi(v) > 0) { cache.device_spare = 1; }
+        if (sink_gpu_maps_cache()) { cache.device_spare = 1; }
         cache.before_discard_arg = this;
         vram.ram_slot_locked = [this](int entry) { return entry >= 0 && host_lock.is_locked(size_t(entry)); };
         lookahead.enabled = configuration.policy.prefill_lookahead;

@@ -36,7 +36,8 @@ template<class T, class F> result<T> guarded(F && call) noexcept {
 bool same_config(const client_config & a, const client_config & b) noexcept {
     return a.unified == b.unified && a.reserve_bytes == b.reserve_bytes &&
         a.margin_bytes == b.margin_bytes && a.explicit_reserve_bytes == b.explicit_reserve_bytes &&
-        a.reclaimable_file == b.reclaimable_file && a.budget_bytes == b.budget_bytes;
+        a.reclaimable_file == b.reclaimable_file && a.budget_bytes == b.budget_bytes &&
+        a.default_budget_bytes == b.default_budget_bytes;
 }
 }
 namespace detail {
@@ -118,7 +119,7 @@ struct process_arbiter::impl {
         return total;
     }
     void refresh_config() noexcept {
-        uint64_t reserve = 512ull << 20, margin = reserve, explicit_reserve = 0, envelope = 0;
+        uint64_t reserve = 512ull << 20, margin = reserve, explicit_reserve = 0, envelope = 0, defaulted = 0;
         bool unified = domain_unified, reclaimable = domain_reclaimable;
         for (const auto & pair : clients) {
             if (!pair.second->configured) { continue; }
@@ -129,14 +130,18 @@ struct process_arbiter::impl {
             explicit_reserve = std::max(explicit_reserve, config.unified ? config.explicit_reserve_bytes : 0);
             // The tightest explicit envelope binds every client of the process.
             if (config.budget_bytes) { envelope = envelope ? std::min(envelope, config.budget_bytes) : config.budget_bytes; }
+            if (config.default_budget_bytes) {
+                defaulted = defaulted ? std::min(defaulted, config.default_budget_bytes) : config.default_budget_bytes;
+            }
         }
         budget.unified = unified; budget.reclaimable_file = reclaimable;
         budget.reserve = reserve; budget.margin = std::max(budget.margin, std::max(margin, reserve));
         budget.explicit_reserve = explicit_reserve;
 #if defined(__linux__)
-        (void) envelope; // the cgroup's memory.max is the Linux envelope
+        (void) envelope; (void) defaulted; // the cgroup's memory.max is the Linux envelope
 #else
         budget.budget = envelope;
+        budget.default_budget = envelope ? 0 : defaulted; // an explicit budget replaces the default
 #endif
     }
     room measure(uint64_t extra, bool full_boost, uint64_t excluding = 0) const {
@@ -255,6 +260,9 @@ result<snapshot> context_client::state() const noexcept {
         out.file_reserve = owner.budget.file_reserve; out.refaults = owner.budget.refaults;
         out.file_updates = owner.budget.file_updates; out.granted = add(state_->committed_grants, state_->external_pending);
         out.margin_updates = owner.margin_updates; out.overlap_skips = state_->overlap_skips; out.cgroup = owner.budget.cgroup;
+#if !defined(__linux__)
+        out.envelope = owner.budget.budget; out.default_envelope = owner.budget.default_budget;
+#endif
         return passed(std::move(out));
     });
 }

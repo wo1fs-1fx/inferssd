@@ -19,6 +19,9 @@
 //      limit, the tighter binding.
 //    With host.budget_mib 0 (the default) and no job limit, the limit is the machine's physical memory, the
 //    budget the framework passes by default, against the same use.
+//      Both OSes, without host.budget_mib: the default envelope (room.h, default_envelope) where a GPU maps the RAM
+//      cache in place, against the same use. It binds the envelope term only: the caches keep within it, and an
+//      allocation the run needs is refused by the limits above it alone (the machine's memory, a job's).
 //    A failed OS query leaves the term unreadable, and the RAM cache then admits nothing. The same limits, holding
 //    `extra` with no reserve beside it, are the limits of room.h.
 //  - system: memory available to a new allocation, less the floor and the open prefill's pages.
@@ -53,8 +56,9 @@ namespace ssd { namespace host {
 
 // One finite limit on this process's memory and the use the OS counts against it.
 struct envelope {
-    const char * source; // "job", "job process", "budget" or "machine"
+    const char * source; // "job", "job process", "budget", "machine" or "default"
     uint64_t limit, used;
+    bool refuses = true; // a limit of room.h: false for the default envelope, which sizes the caches only
 };
 struct envelopes {
     envelope item[3];
@@ -88,6 +92,7 @@ bool job_limits(envelopes & out);
 struct native_ledger : ledger_terms {
     std::string cgroup; // always empty: there is no cgroup to walk
     uint64_t budget = 0;  // host.budget_mib in bytes; 0 leaves the machine's memory as the limit
+    uint64_t default_budget = 0; // the default envelope without host.budget_mib (arbiter.h); 0: none
     uint64_t machine = 0; // the machine's physical memory, read at creation; 0 when unreadable then
 
     native_ledger() {
@@ -109,6 +114,7 @@ struct native_ledger : ledger_terms {
         if (budget) { out.push({"budget", budget, used}); }
         else if (machine) { out.push({"machine", machine, used}); }
         else { return false; }
+        if (!budget && default_budget) { out.push({"default", default_budget, used, false}); }
         return true;
     }
     bool memory_available(uint64_t & bytes) const { return native::available(bytes); }
@@ -123,11 +129,17 @@ struct native_ledger : ledger_terms {
     void envelope_term(uint64_t extra, room & r) const {
         envelopes found;
         if (!limits(found)) { return; }
-        uint64_t missing = 0, spare = UINT64_MAX, lacking = 0;
+        uint64_t missing = 0, spare = UINT64_MAX, lacking = 0, least = UINT64_MAX;
         for (size_t i = 0; i < found.count; ++i) {
             const envelope & e = found.item[i];
             bound(e.limit, e.used, add(reserve, extra), missing, spare);
-            lacking = std::max(lacking, lack(e.limit, e.used, extra));
+            if (e.refuses) { lacking = std::max(lacking, lack(e.limit, e.used, extra)); }
+            // the envelope that leaves the least names the term
+            const uint64_t left = e.used < e.limit ? e.limit - e.used : 0;
+            if (left < least) {
+                least = left;
+                r.envelope_source = e.source; r.envelope_limit = e.limit; r.envelope_used = e.used;
+            }
         }
         set_envelope(missing, spare, r);
         set_limits(lacking, r);

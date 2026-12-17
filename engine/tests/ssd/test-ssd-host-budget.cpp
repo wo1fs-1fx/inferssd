@@ -178,6 +178,65 @@ static void explicit_budget() {
     require(!client(std::make_shared<process_arbiter>(), config)->configure(client_config{}), "budget change refused");
 }
 
+// The default envelope (no host.budget_mib, a GPU that maps the RAM cache): half the machine's memory, at least 6 GiB
+// left; it holds the caches as a budget does, but an allocation the run needs is bounded by the machine alone, and an
+// explicit budget replaces it.
+static void default_budget() {
+    require(default_envelope(0) == 0 && default_envelope(4 * GiB) == 0, "a machine under the kept minimum has none");
+    require(default_envelope(8 * GiB) == 2 * GiB && default_envelope(12 * GiB) == 6 * GiB, "small machines keep 6 GiB");
+    require(default_envelope(16 * GiB) == 8 * GiB && default_envelope(24 * GiB) == 12 * GiB &&
+            default_envelope(36 * GiB) == 18 * GiB && default_envelope(96 * GiB) == 48 * GiB &&
+            default_envelope(192 * GiB) == 96 * GiB, "larger machines keep half");
+    const uint64_t used = process_use();
+    const uint64_t value = used + 512 * MiB + 256 * MiB;
+    native_ledger ledger;
+    ledger.default_budget = value;
+    envelopes found;
+    require(ledger.limits(found) && found.count >= 2, "default envelope readable");
+    print("default", found);
+    const envelope & d = found.item[found.count - 1];
+    require(std::strcmp(d.source, "default") == 0 && d.limit == value && !d.refuses, "the default envelope is listed");
+    require(found.item[found.count - 2].refuses, "the machine still refuses");
+    const room r = ledger.measure(0);
+    print("default", r);
+    require(r.cgroup == room_ok && r.cgroup_surplus <= 256 * MiB && r.cgroup_surplus > 128 * MiB,
+            "default room is the default less use and reserve");
+    require(r.envelope_source && std::strcmp(r.envelope_source, "default") == 0 && r.envelope_limit == value &&
+            r.envelope_used >= used, "the default names the envelope term");
+    const room over = ledger.measure(GiB);
+    require(over.cgroup == room_pressure && over.limits == room_ok, "the default binds the caches, not the run");
+    const room past = ledger.measure(add(ledger.machine, GiB));
+    require(past.limits == room_pressure, "the machine still bounds the run");
+    ledger.budget = value + GiB;
+    envelopes set;
+    require(ledger.limits(set) && std::strcmp(set.item[set.count - 1].source, "budget") == 0, "a budget replaces it");
+    for (size_t i = 0; i < set.count; ++i) { require(std::strcmp(set.item[i].source, "default") != 0, "no default"); }
+
+    auto owner = std::make_shared<process_arbiter>();
+    client_config config;
+    config.default_budget_bytes = value;
+    auto c = client(owner, config);
+    const auto state = c->state();
+    require(state && state.value.default_envelope == value && state.value.envelope == 0, "the arbiter holds the default");
+    const auto measured = c->measure(0);
+    require(bool(measured) && measured.value.cgroup == room_ok, "measure under the default");
+    const uint64_t surplus = measured.value.cgroup_surplus;
+    auto cache = c->take(surplus + 64 * MiB, 0, requester::ram_cache, true, allocation_class::tracked);
+    require(!cache && cache.code == ssd::status::resource, "the RAM cache grew past the default envelope");
+    {
+        auto needed = c->take(surplus + GiB);
+        require(bool(needed) && bool(needed.value), "the default refused an allocation the run needs");
+        needed.value.cancel();
+    }
+    client_config budgeted;
+    budgeted.budget_bytes = value + 2 * GiB;
+    auto other = client(owner, budgeted);
+    const auto replaced = other->state();
+    require(replaced && replaced.value.envelope == value + 2 * GiB && replaced.value.default_envelope == 0,
+            "an explicit budget replaces the default");
+    require(!client(std::make_shared<process_arbiter>(), config)->configure(client_config{}), "default change refused");
+}
+
 #if defined(_WIN32)
 // Host use is the commit less the video memory held in discrete adapters' local segments, and the system term stays
 // within the physical memory available however far the paging files may grow, leaving the commit the process's
@@ -252,6 +311,7 @@ int main() {
     use_tracks_allocation();
     machine();
     explicit_budget();
+    default_budget();
 #if defined(_WIN32)
     host_use_and_commit();
     job_limit(); // last: the process stays in the job
