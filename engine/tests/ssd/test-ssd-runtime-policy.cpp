@@ -175,7 +175,34 @@ static void lane_window_contract() {
         cost.gpu_host_fixed_us + 300 * cost.gpu_host_route_us < 1000,
         "a layer of one-route experts after it does not set the lane's slope");
 }
+// Short passes teach nothing. The sink asks prefill_pass_teaches before each pass's samples reach the lines: a wide pass
+// fits the lane's line; then chat turns (a few dozen tokens, the lane's experts at a route or two each, its fixed costs
+// most of each sample) would fit a slope of about 70 us a route, which prices a 24K-token pass's experts (hundreds of
+// routes each) far above the CPU. Below the minimum they leave the line as the wide pass left it.
+static void short_pass_contract() {
+    check(!prefill_pass_teaches(1, 1, 128) && !prefill_pass_teaches(4, 1, 128) && !prefill_pass_teaches(127, 1, 128) &&
+        prefill_pass_teaches(128, 1, 128) && prefill_pass_teaches(24000, 1, 128),
+        "passes under the minimum, and the vector engine's, teach nothing");
+    check(!prefill_pass_teaches(1, 1, 0) && prefill_pass_teaches(2, 1, 0) && prefill_pass_teaches(4, 1, 1),
+        "a minimum of 0 or 1 keeps the earlier rule: every pass above the vector engine's");
+    prefill_learning s; s.window = 4; cost_lines prior, cost;
+    prefill_feedback wide = {}; wide.ntokens = 2048;
+    for (const double x : {100.0, 300.0, 1000.0, 3000.0}) { wide.host.add(x, 100 + 0.94 * x); }
+    for (int i = 0; i < 4; ++i) { s.cpu_fit = {}; s.cpu_fit.add(10, 200); (void) observe_prefill_lines(s, cost, prior, wide); }
+    const double fixed = cost.gpu_host_fixed_us, route = cost.gpu_host_route_us;
+    prefill_feedback turn = {}; turn.ntokens = 24;
+    for (const double x : {1.0, 2.0, 3.0, 4.0}) { turn.host.add(x, 65 + 70 * x); }
+    prefill_learning taught = s; cost_lines taught_cost = cost;
+    for (int i = 0; i < 4; ++i) {
+        taught.cpu_fit = {}; taught.cpu_fit.add(2, 60); (void) observe_prefill_lines(taught, taught_cost, prior, turn);
+        if (prefill_pass_teaches(turn.ntokens, 1, 128)) { s.cpu_fit = {}; (void) observe_prefill_lines(s, cost, prior, turn); }
+    }
+    check(taught_cost.gpu_host_route_us > 30, "learned from, chat turns fit a lane slope that prices a prompt out");
+    check(cost.gpu_host_fixed_us == fixed && cost.gpu_host_route_us == route,
+        "skipped, they leave the lane's line as the wide pass left it");
+}
 int main() {
     learning_contract(); prefetch_contract(); placement_contract(); calibration_contract(); lane_window_contract();
+    short_pass_contract();
     std::puts("RUNTIME_POLICY_PASS learning placement prefetch calibration");
 }
