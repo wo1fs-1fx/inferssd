@@ -59,6 +59,7 @@ struct snapshot {
     bool configured = false, unified = false, reclaimable_file = false;
     uint64_t client_id = 0, reserve = 0, margin = 0, explicit_reserve = 0, floor = 0;
     uint64_t prefill_pages = 0, all_prefill_pages = 0, pending_bytes = 0, device_held = 0, all_device_held = 0;
+    uint64_t returning = 0, all_returning = 0;
     uint64_t file_reserve = 0, refaults = 0, file_updates = 0;
     uint64_t granted = 0, margin_updates = 0, overlap_skips = 0;
     // macOS and Windows: host.budget_mib's envelope and the default envelope in force (0 for none); Linux: 0.
@@ -132,6 +133,9 @@ class context_client {
     // GPU tier and the RAM cache share it. The owner publishes its total before it commits an allocation's ticket and
     // after it frees. Off unified memory device memory is not this DRAM and the value is ignored.
     [[nodiscard]] result<void> set_device_held(uint64_t) noexcept;
+    // What this context's caches gave back that a device still maps (ledger_terms::returning): the system term counts
+    // every context's as available until it is set back to 0, once the device has let its mappings go.
+    [[nodiscard]] result<void> set_returning(uint64_t) noexcept;
     [[nodiscard]] result<void> clear_prefill_pages() noexcept { return set_prefill_pages(0); }
     [[nodiscard]] result<uint64_t> dram_bytes(uint64_t host, uint64_t device) const noexcept;
     [[nodiscard]] result<room> measure(uint64_t extra, bool full_boost = false) const noexcept;

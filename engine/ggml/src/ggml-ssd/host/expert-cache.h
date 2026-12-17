@@ -90,6 +90,7 @@ struct cache_client_view {
     uint64_t floor() const { return state().floor; }
     uint64_t dram_bytes(uint64_t host, uint64_t device) const { return detail::cache_host_value(client->dram_bytes(host, device)); }
     void set_prefill_pages(uint64_t pages) { detail::cache_host_value(client->set_prefill_pages(pages)); }
+    void set_returning(uint64_t bytes) { detail::cache_host_value(client->set_returning(bytes)); }
     bool update_file_reserve() { return detail::cache_host_value(client->update_file_reserve()); }
     void begin_interval(uint64_t held) { detail::cache_host_value(client->begin_interval(held)); }
     bool end_interval(bool consecutive, uint64_t held, uint64_t & unknown) {
@@ -159,6 +160,14 @@ struct expert_cache {
     // The last answer check_room got and the rejections per short term, for the receipts: on a discrete GPU the
     // cgroup term is meant to bind, so a system-term rejection there points at memory the cgroup does not see.
     mutable ssd::host::room last_room;
+    // What this cache's reclaims gave back that a device still maps (reclaim_for_guard), published to the ledger
+    // (set_returning) until the next graph's begin; and how often a round left some, the most at once.
+    uint64_t returning_bytes = 0, stats_returning_rounds = 0, stats_returning_peak = 0;
+    void clear_returning() {
+        if (!returning_bytes) { return; }
+        returning_bytes = 0;
+        ledger.set_returning(0);
+    }
     uint64_t cgroup_rejections = 0, system_rejections = 0;
     void count_rejection() {
         cgroup_rejections += last_room.cgroup_shortage != 0;
@@ -347,7 +356,13 @@ struct expert_cache {
                 ledger.state().cgroup.empty() ? "-" : ledger.state().cgroup.c_str(),
                 (unsigned long long) ledger.state().envelope, (unsigned long long) ledger.state().default_envelope);
     }
-    ~expert_cache() { release(); }
+    ~expert_cache() {
+        if (stats_returning_rounds) {
+            std::fprintf(stderr, "[ssd_cpu_sink_cache] returning rounds=%llu peak_bytes=%llu\n",
+                    (unsigned long long) stats_returning_rounds, (unsigned long long) stats_returning_peak);
+        }
+        release();
+    }
     void release() {
         if (arena && before_release) { before_release(before_release_arg); }
         if (arena && before_unmap) { before_unmap(before_unmap_arg); }
@@ -434,6 +449,9 @@ struct expert_cache {
         }
     }
     void begin(uint64_t next_epoch, uint64_t next_token, bool decode) {
+        // The device let go of its mappings before this graph (llama_ssd_metal_experts::refresh, or its release before a
+        // prompt pass): what the last graph's reclaims gave back under them has come back.
+        clear_returning();
         if (!decode) {
             // No run can be in flight under run_mutex. The optional read-only
             // prefill path may lease retained valid entries, but never trains,
@@ -668,11 +686,12 @@ struct expert_cache {
             const auto held = ledger.state();
             std::fprintf(stderr,
                     "[ssd_cpu_sink_cache] cache_shrink=1 reason=%s target_slots=%zu before_slots=%zu after_slots=%zu released_bytes=%llu valid_bytes=%llu%s"
-                    " available=%llu floor=%llu system_shortage=%llu cgroup_shortage=%llu prefill_pages=%llu all_prefill_pages=%llu\n",
+                    " available=%llu returning=%llu floor=%llu system_shortage=%llu cgroup_shortage=%llu prefill_pages=%llu all_prefill_pages=%llu\n",
                     reason, target, before, after,
                     (unsigned long long) (stats.released_bytes - released_before),
                     (unsigned long long) stats.valid_bytes, moves,
-                    (unsigned long long) last_room.available, (unsigned long long) last_room.floor,
+                    (unsigned long long) last_room.available, (unsigned long long) last_room.returning,
+                    (unsigned long long) last_room.floor,
                     (unsigned long long) last_room.system_shortage, (unsigned long long) last_room.cgroup_shortage,
                     (unsigned long long) held.prefill_pages, (unsigned long long) held.all_prefill_pages);
         }
@@ -711,10 +730,22 @@ struct expert_cache {
             before = after;
             state = check_room(extra, &shortage, nullptr, full_boost);
             // A device that maps the slots (device_spare) keeps the pages of the ones given back until it lets its
-            // mapping go (before its next graph): a round whose discards freed less than half of what they gave back
-            // ends the reclaim, rather than give back the whole cache for room that comes back a graph later.
+            // mapping go (before its next graph). What the discards gave back and the room did not show is on its way:
+            // the ledger counts it as available until the next token (returning), so that the admissions after this
+            // one, which find the same shortage the discards left, do not give back the same room again. Without it
+            // each decode layer's admission gave back another round, and a token could give back gigabytes for room
+            // that comes back a graph later. A round whose room still does not show then ends the reclaim, rather than
+            // give back the whole cache.
             const uint64_t freed = stats.released_bytes - released;
-            const uint64_t gained = short_before > shortage ? short_before - shortage : 0;
+            uint64_t gained = short_before > shortage ? short_before - shortage : 0;
+            if (device_spare && freed > gained) {
+                returning_bytes = add(returning_bytes, freed - gained);
+                ledger.set_returning(returning_bytes);
+                ++stats_returning_rounds;
+                stats_returning_peak = std::max(stats_returning_peak, returning_bytes);
+                state = check_room(extra, &shortage, nullptr, full_boost);
+                gained = short_before > shortage ? short_before - shortage : 0;
+            }
             if (device_spare && state == room_pressure && freed && gained < freed / 2) { break; }
         }
         return state == room_ok;
@@ -745,10 +776,11 @@ struct expert_cache {
         const auto held = ledger.state();
         std::fprintf(stderr,
                 "[ssd_cpu_sink_cache] admission_rejected=1 reason=%s term=%s mapping_retained=1 reserve_bytes=%llu extra_bytes=%llu enabled_slots=%zu"
-                " available=%llu floor=%llu system_shortage=%llu cgroup_shortage=%llu prefill_pages=%llu all_prefill_pages=%llu\n",
+                " available=%llu returning=%llu floor=%llu system_shortage=%llu cgroup_shortage=%llu prefill_pages=%llu all_prefill_pages=%llu\n",
                 reason, binding_term(last_room), (unsigned long long) held.reserve,
                 (unsigned long long) stats.last_guard_extra_bytes, enabled_slots(),
-                (unsigned long long) last_room.available, (unsigned long long) last_room.floor,
+                (unsigned long long) last_room.available, (unsigned long long) last_room.returning,
+                (unsigned long long) last_room.floor,
                 (unsigned long long) last_room.system_shortage, (unsigned long long) last_room.cgroup_shortage,
                 (unsigned long long) held.prefill_pages, (unsigned long long) held.all_prefill_pages);
     }

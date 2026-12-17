@@ -44,6 +44,8 @@ struct room {
     bool system = false; // the available memory was read
     // available: what a new allocation may take, less boost_headroom when measured at the full watermark boost
     uint64_t available = 0, floor = 0, system_shortage = 0, system_surplus = 0, boost_headroom = 0;
+    // returning: memory the caches gave back that a device still maps, counted beside `available` (ledger_terms)
+    uint64_t returning = 0;
     [[nodiscard]] bool fits() const noexcept { return !cgroup_shortage && !system_shortage; }
     [[nodiscard]] uint64_t shortage() const noexcept { return std::max(cgroup_shortage, system_shortage); }
     // What both readable terms leave; UINT64_MAX when neither binds.
@@ -76,6 +78,11 @@ struct ledger_terms {
     uint64_t prefill_pages = 0;
     // Unified memory on Linux (ledger.h): the server's file pages the floor keeps, grown by refaults.
     uint64_t file_reserve = 0, refaults = 0, file_updates = 0;
+    // What the caches gave back that a device still maps (a GPU that reads a RAM cache's slots in place keeps their
+    // pages until it lets its mapping go, before its next graph): on its way back, so the system term counts it as
+    // available. Else each admission until then would find the same shortage the last discards left, and give back
+    // the same room again.
+    uint64_t returning = 0;
 
     [[nodiscard]] uint64_t floor() const noexcept { return add(add(file_reserve, margin), explicit_reserve); }
 
@@ -107,9 +114,10 @@ struct ledger_terms {
         r.available = available;
         r.boost_headroom = headroom;
         r.floor = floor();
-        const uint64_t need = add(add(r.floor, prefill_pages), extra);
-        r.system_shortage = need > available ? need - available : 0;
-        r.system_surplus = available > need ? available - need : 0;
+        r.returning = returning;
+        const uint64_t need = add(add(r.floor, prefill_pages), extra), seen = add(available, returning);
+        r.system_shortage = need > seen ? need - seen : 0;
+        r.system_surplus = seen > need ? seen - need : 0;
     }
 };
 

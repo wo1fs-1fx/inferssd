@@ -307,7 +307,55 @@ static void job_limit() {
 }
 #endif
 
+// Memory the caches gave back that a device still maps (set_returning) is on its way back: the system term counts
+// it beside the available memory, every context sees every context's, and it goes when set back to 0 or the context
+// closes. Without it each admission until the device let go found the same shortage and gave back the same room again.
+static void returning_room() {
+    ledger_terms terms;
+    room r;
+    terms.system_term(100 * MiB, 0, 0, r); // 100 MiB available under a 512 MiB floor: 412 MiB short
+    require(r.system_shortage == 412 * MiB && !r.system_surplus && !r.returning, "the floor's shortage changed");
+    terms.returning = 400 * MiB;
+    terms.system_term(100 * MiB, 0, 0, r);
+    require(r.system_shortage == 12 * MiB && r.returning == 400 * MiB && r.available == 100 * MiB,
+            "memory on its way back was not counted beside the available, or changed the reading");
+    terms.returning = GiB;
+    terms.system_term(100 * MiB, 0, 64 * MiB, r);
+    require(!r.system_shortage && r.system_surplus == GiB + 100 * MiB - 512 * MiB - 64 * MiB,
+            "memory on its way back did not leave its surplus");
+
+    auto owner = std::make_shared<process_arbiter>();
+    auto made = owner->make_client(), other_made = owner->make_client();
+    require(made && other_made, "make_client");
+    auto & c = *made.value;
+    auto & other = *other_made.value;
+    client_config config;
+    config.unified = true;
+    require(bool(c.configure(config)) && bool(other.configure(config)), "configure");
+    const auto plain = other.measure(0);
+    require(plain && plain.value.system && !plain.value.returning, "a room without anything returning");
+    require(bool(c.set_returning(3 * GiB)), "set_returning");
+    const auto held = c.state(), seen = other.state();
+    require(held && held.value.returning == 3 * GiB && held.value.all_returning == 3 * GiB && seen &&
+            !seen.value.returning && seen.value.all_returning == 3 * GiB, "returning was not published for the process");
+    const auto counted = other.measure(0);
+    require(counted && counted.value.returning == 3 * GiB, "another context's room did not count it");
+    // The machine's memory moves between the two readings; the term is its own reading plus what returns.
+    const uint64_t need = counted.value.floor, seen_bytes = counted.value.available + 3 * GiB;
+    require(counted.value.system_surplus == (seen_bytes > need ? seen_bytes - need : 0),
+            "the system term did not add what returns to the available memory");
+    require(bool(c.set_returning(0)), "set_returning 0");
+    const auto cleared = other.measure(0);
+    require(cleared && !cleared.value.returning, "returning stayed after it was set back to 0");
+    require(bool(c.set_returning(GiB)), "set_returning again");
+    c.close();
+    const auto closed = other.state();
+    require(closed && !closed.value.all_returning, "a closed context's returning memory stayed");
+    std::printf("returning: counted beside the available memory, by every context, until cleared or closed\n");
+}
+
 int main() {
+    returning_room();
     use_tracks_allocation();
     machine();
     explicit_budget();
