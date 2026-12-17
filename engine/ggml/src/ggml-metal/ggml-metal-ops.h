@@ -92,6 +92,8 @@ int ggml_metal_op_arange            (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_timestep_embedding(ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_argmax            (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_row_mask          (ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_top_k_mask         (ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_lightning_indexer  (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_dsv4_hc_comb      (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_dsv4_hc_pre       (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_dsv4_hc_post      (ggml_metal_op_t ctx, int idx);

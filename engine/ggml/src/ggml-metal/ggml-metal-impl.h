@@ -1216,6 +1216,76 @@ typedef struct {
      int32_t nth;
 } ggml_metal_kargs_row_mask;
 
+// GGML_OP_TOP_K_MASK
+typedef struct {
+    int32_t  n_kv;
+    int32_t  ne1;
+    int32_t  ne2;
+    int32_t  ne3;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    int32_t  m1;
+    int32_t  m2;
+    int32_t  m3;
+    uint64_t mnb1;
+    uint64_t mnb2;
+    uint64_t mnb3;
+    int32_t  n_top;
+    uint64_t tnb0;
+    uint64_t tnb1;
+    uint64_t tnb2;
+    uint64_t tnb3;
+    int32_t  has_score;
+    uint64_t snb0;
+    uint64_t snb1;
+    uint64_t snb2;
+    uint64_t snb3;
+    int32_t  n_blk;   // 0: no blocks, a pick is a cell
+    int32_t  n_pick;
+    uint64_t bnb0;
+    uint64_t bnb1;
+    int32_t  n_extra;
+    uint64_t enb0;
+    uint64_t enb1;
+    uint64_t enb2;
+    uint64_t enb3;
+} ggml_metal_kargs_top_k_mask;
+
+// GGML_OP_TOP_K by radix select
+typedef struct {
+    int32_t  n;     // values a row
+    int32_t  k;     // indices a row keeps
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    uint64_t nb1;   // dst
+    uint64_t nb2;
+    uint64_t nb3;
+} ggml_metal_kargs_top_k_radix;
+
+// GGML_OP_LIGHTNING_INDEXER
+typedef struct {
+    int32_t  n_embd;
+    int32_t  n_head;
+    int32_t  n_kv;
+    uint64_t nbq1;
+    uint64_t nbq2;
+    uint64_t nbq3;
+    uint64_t nbk2;
+    uint64_t nbk3;
+    uint64_t nbw1;
+    uint64_t nbw3;
+    int32_t  nem3;
+    uint64_t nbm1;
+    uint64_t nbm3;
+    uint64_t nb1;
+    uint64_t nb3;
+    int32_t  t0;   // the token rows and cells this dispatch takes
+    int32_t  p0;
+    int32_t  p1;
+} ggml_metal_kargs_lightning_indexer;
+
 typedef struct {
      int32_t n_tokens;
      int32_t n_iter;

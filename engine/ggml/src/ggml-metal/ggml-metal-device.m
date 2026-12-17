@@ -1405,6 +1405,17 @@ static bool ggml_metal_mul_mat_type_supported(enum ggml_type type) {
     }
 }
 
+// SSDTEST_METAL_NO_QSA_OPS=1: Metal doesn't take GGML_OP_LIGHTNING_INDEXER or GGML_OP_TOP_K_MASK, so a model builds
+// their plain forms (for comparisons)
+static bool ggml_metal_qsa_ops_off(void) {
+    static int off = -1;
+    if (off < 0) {
+        const char * e = getenv("SSDTEST_METAL_NO_QSA_OPS");
+        off = e != NULL && *e != '\0' && strcmp(e, "0") != 0;
+    }
+    return off != 0;
+}
+
 bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_tensor * op) {
     const bool has_simdgroup_mm        = dev->props.has_simdgroup_mm;
     const bool has_simdgroup_reduction = dev->props.has_simdgroup_reduction;
@@ -1521,6 +1532,20 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 op->type == GGML_TYPE_I64;
         case GGML_OP_ARGMAX:
             return has_simdgroup_reduction;
+        case GGML_OP_LIGHTNING_INDEXER:
+            return !ggml_metal_qsa_ops_off() && op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+                op->src[2]->type == GGML_TYPE_F32 && op->src[3] != NULL && op->src[3]->type == GGML_TYPE_F16 &&
+                op->nb[0] == sizeof(float) && op->src[0]->nb[0] == sizeof(float) && op->src[1]->nb[0] == sizeof(float) &&
+                op->src[2]->nb[0] == sizeof(float) && op->src[3]->nb[0] == sizeof(ggml_fp16_t) &&
+                op->src[0]->ne[0] % 8 == 0 && op->src[0]->nb[2] % sizeof(float) == 0 && op->src[1]->nb[2] % sizeof(float) == 0 &&
+                op->src[0]->ne[0] == op->src[1]->ne[0] && op->src[1]->ne[1] == 1;
+        case GGML_OP_TOP_K_MASK:
+            return !ggml_metal_qsa_ops_off() && (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) && op->src[0]->type == op->type &&
+                op->nb[0] == ggml_type_size(op->type) && op->src[0]->nb[0] == ggml_type_size(op->type) &&
+                op->src[1]->type == GGML_TYPE_I32 &&
+                (op->src[2] == NULL || op->src[2]->type == GGML_TYPE_F32) &&
+                (op->src[3] == NULL || op->src[3]->type == GGML_TYPE_I32) &&
+                (op->src[4] == NULL || op->src[4]->type == GGML_TYPE_I32);
         case GGML_OP_ROW_MASK:
             return op->src[0]->type == GGML_TYPE_I32 && ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op) &&
                 (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16);

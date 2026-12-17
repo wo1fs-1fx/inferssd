@@ -9487,6 +9487,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int kv : { 1, 7, 8, 63, 64, 65 }) {
         test_cases.emplace_back(new test_lightning_indexer(128, 64, kv, 32, 4, 1, GGML_TYPE_F16));
     }
+    // f32 K at the edges of Metal's blocks (8 tokens, 32 cells): partial blocks of each, a few tokens and many
+    for (int kv : { 1, 7, 8, 31, 32, 33, 63, 64, 65, 200 }) {
+        for (int nb : { 1, 7, 8, 33 }) {
+            test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, nb, 1, 1, GGML_TYPE_F32));
+        }
+        test_cases.emplace_back(new test_lightning_indexer(64, 6, kv, 16, 2, 1, GGML_TYPE_F32));
+    }
     test_cases.emplace_back(new test_group_norm(GGML_TYPE_F32, {64, 64, 320, 1}));
     test_cases.emplace_back(new test_group_norm(GGML_TYPE_F32, {9, 9, 1280, 1}));
     test_cases.emplace_back(new test_group_norm_mul_add(GGML_TYPE_F32, {64, 64, 320, 1}));
@@ -10027,6 +10034,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
                 test_cases.emplace_back(new test_scale(GGML_TYPE_F32, {n_pool, 4*nt, 1, 1}, 0.0884f));
                 test_cases.emplace_back(new test_bin_bcast(ggml_add, GGML_TYPE_F32, {n_pool, nt, 1, 1}, {1, 1, 1, 1}));
                 test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {n_pool, nt, 1, 1}, 512));
+                // the fused forms: the indexer's scores and the selection mask in one op each
+                test_cases.emplace_back(new test_lightning_indexer(128, 4, n_pool, nt, 1, 1, GGML_TYPE_F32));
+                test_cases.emplace_back(new test_top_k_mask(GGML_TYPE_F16, n_kv, 4, n_pool, 512, 3, true, nt, 1, 1, true, true));
                 test_cases.emplace_back(new test_fill(-INFINITY, GGML_TYPE_F16, {n_kv + 2056, nt, 1, 1}));
                 test_cases.emplace_back(new test_cpy(GGML_TYPE_F16, GGML_TYPE_F16, {n_kv, nt, 1, 1}));
                 for (double same : {0.0, 0.9}) {

@@ -3030,6 +3030,398 @@ typedef decltype(kernel_row_mask<float>) kernel_row_mask_t;
 template [[host_name("kernel_row_mask_f32")]] kernel kernel_row_mask_t kernel_row_mask<float>;
 template [[host_name("kernel_row_mask_f16")]] kernel kernel_row_mask_t kernel_row_mask<half>;
 
+// GGML_OP_LIGHTNING_INDEXER: res[c, t] = sum_h w[h, t]*relu(q[:, h, t].k[:, c]) + mask[c, t], q, k, w and res f32,
+// the mask f16 (as ggml_compute_forward_lightning_indexer)
+
+// a thread a cell and token: the edges and a few tokens (a written one)
+kernel void kernel_lightning_indexer_vec(
+        constant ggml_metal_kargs_lightning_indexer & args,
+        device const char * q,
+        device const char * k,
+        device const char * w,
+        device const char * m,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort3 ntg  [[threads_per_threadgroup]]) {
+    const int32_t c = args.p0 + tgpig[0]*ntg[0] + tiitg;
+    const int32_t t = args.t0 + tgpig[1];
+    const int32_t s = tgpig[2];
+
+    if (c >= args.p1) {
+        return;
+    }
+
+    device const float * kr = (device const float *) (k + (int64_t) c*args.nbk2 + s*args.nbk3);
+    device const float * wr = (device const float *) (w + t*args.nbw1 + s*args.nbw3);
+
+    float score = 0.0f;
+    for (int32_t h = 0; h < args.n_head; ++h) {
+        device const float * qr = (device const float *) (q + h*args.nbq1 + t*args.nbq2 + s*args.nbq3);
+
+        float qk = 0.0f;
+        for (int32_t i = 0; i < args.n_embd; ++i) {
+            qk += qr[i]*kr[i];
+        }
+
+        score += max(qk, 0.0f)*wr[h];
+    }
+
+    device const half  * mr = (device const half  *) (m   + t*args.nbm1 + (s%args.nem3)*args.nbm3);
+    device       float * dr = (device       float *) (dst + t*args.nb1  + s*args.nb3);
+
+    dr[c] = score + (float) mr[c];
+}
+
+// a simdgroup a block of 8 token rows and 32 cells: for 4 heads at a time, the 8x32 scores as simdgroup matrices over
+// the head size, relu on their elements, then sum_h diag(w_h)*relu(S_h). full blocks only (the vec kernel takes the
+// edges); shmem: 512 floats a simdgroup
+kernel void kernel_lightning_indexer_mm(
+        constant ggml_metal_kargs_lightning_indexer & args,
+        device const char * q,
+        device const char * k,
+        device const char * w,
+        device const char * m,
+        device       char * dst,
+        threadgroup float * shmem [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort3 ntg  [[threads_per_threadgroup]]) {
+    const short NSG = ntg[1];
+
+    const int32_t t0 = args.t0 + tgpig[1]*8;
+    const int32_t c0 = args.p0 + (tgpig[0]*NSG + sgitg)*32;
+    const int32_t s  = tgpig[2];
+
+    if (c0 + 32 > args.p1) {
+        return;
+    }
+
+    threadgroup float * sd = shmem + sgitg*512; // the diagonal weight tiles of 4 heads
+    threadgroup float * so = sd + 256;          // the 8 x 32 block
+
+    simdgroup_float8x8 out[4];
+    FOR_UNROLL (short j = 0; j < 4; ++j) {
+        out[j] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    }
+
+    const int32_t qs = args.nbq2/4;
+    const int32_t ks = args.nbk2/4;
+
+    device const float * kb = (device const float *) (k + s*args.nbk3) + (int64_t) c0*ks;
+
+    for (int32_t h0 = 0; h0 < args.n_head; h0 += 4) {
+        for (short i = tiisg; i < 256; i += N_SIMDWIDTH) {
+            const short   hl = i/64;
+            const short   r  = (i/8)%8;
+            const short   cc = i%8;
+            const int32_t h  = h0 + hl;
+            sd[i] = (r == cc && h < args.n_head) ? ((device const float *) (w + (t0 + r)*args.nbw1 + s*args.nbw3))[h] : 0.0f;
+        }
+
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 S[4][4];
+        FOR_UNROLL (short hl = 0; hl < 4; ++hl) {
+            FOR_UNROLL (short j = 0; j < 4; ++j) {
+                S[hl][j] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+            }
+        }
+
+        device const float * qb[4];
+        FOR_UNROLL (short hl = 0; hl < 4; ++hl) {
+            const int32_t h = min(h0 + hl, args.n_head - 1); // a head past the last reads the last; its weight is 0
+            qb[hl] = (device const float *) (q + h*args.nbq1 + (int64_t) t0*args.nbq2 + s*args.nbq3);
+        }
+
+        for (int32_t d = 0; d < args.n_embd; d += 8) {
+            simdgroup_float8x8 mq[4];
+            simdgroup_float8x8 mk[4];
+
+            FOR_UNROLL (short hl = 0; hl < 4; ++hl) {
+                simdgroup_load(mq[hl], qb[hl] + d, qs);
+            }
+            FOR_UNROLL (short j = 0; j < 4; ++j) {
+                simdgroup_load(mk[j], kb + (int64_t) 8*j*ks + d, ks, 0, true);
+            }
+
+            FOR_UNROLL (short hl = 0; hl < 4; ++hl) {
+                FOR_UNROLL (short j = 0; j < 4; ++j) {
+                    simdgroup_multiply_accumulate(S[hl][j], mq[hl], mk[j], S[hl][j]);
+                }
+            }
+        }
+
+        FOR_UNROLL (short hl = 0; hl < 4; ++hl) {
+            simdgroup_float8x8 D;
+            simdgroup_load(D, sd + 64*hl, 8);
+
+            FOR_UNROLL (short j = 0; j < 4; ++j) {
+                S[hl][j].thread_elements()[0] = max(S[hl][j].thread_elements()[0], 0.0f);
+                S[hl][j].thread_elements()[1] = max(S[hl][j].thread_elements()[1], 0.0f);
+
+                simdgroup_multiply_accumulate(out[j], D, S[hl][j], out[j]);
+            }
+        }
+
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    FOR_UNROLL (short j = 0; j < 4; ++j) {
+        simdgroup_store(out[j], so + 8*j, 32);
+    }
+
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (short i = tiisg; i < 256; i += N_SIMDWIDTH) {
+        const int32_t t = t0 + i/32;
+        const int32_t c = c0 + i%32;
+
+        device const half  * mr = (device const half  *) (m   + t*args.nbm1 + (s%args.nem3)*args.nbm3);
+        device       float * dr = (device       float *) (dst + t*args.nb1  + s*args.nb3);
+
+        dr[c] = so[i] + (float) mr[c];
+    }
+}
+
+// GGML_OP_TOP_K by radix select: one threadgroup a row finds the k-th largest value from histograms of its order-keys
+// (the top 11 bits, the next 11, the last 10; each pass counts only the keys under the bins chosen so far), then lists
+// the indices of the larger values and enough of the equal ones, each in index order. The row's indices come out
+// unordered by value, as GGML_OP_TOP_K allows. shmem: 2048 bins, then 72 for the scans
+static inline uint top_k_key(float x) {
+    const uint u = as_type<uint>(x);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+kernel void kernel_top_k_radix_f32_i32(
+        constant ggml_metal_kargs_top_k_radix & args,
+        device const char * src0,
+        device       char * dst,
+        threadgroup  uint * shmem [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort3 ntg  [[threads_per_threadgroup]]) {
+    const int32_t i1 = tgpig[0];
+    const int32_t i2 = tgpig[1];
+    const int32_t i3 = tgpig[2];
+
+    const int32_t nth = ntg[0];
+    const short   nsg = nth/N_SIMDWIDTH;
+
+    if (args.k <= 0) {
+        return;
+    }
+
+    device const float   * row = (device const float   *) (src0 + i1*args.nb01 + i2*args.nb02 + i3*args.nb03);
+    device       int32_t * out = (device       int32_t *) (dst  + i1*args.nb1  + i2*args.nb2  + i3*args.nb3);
+
+    threadgroup atomic_uint * hist = (threadgroup atomic_uint *) shmem;
+    threadgroup uint        * scan = shmem + 2048;
+
+    uint    prefix = 0;
+    uint    pmask  = 0;
+    int32_t kk     = args.k; // still to take among the keys under the prefix
+
+    for (short pass = 0; pass < 3; ++pass) {
+        const uint sh = pass == 0 ? 21 : pass == 1 ? 10 : 0;
+        const uint nb = pass == 2 ? 1024 : 2048;
+
+        for (uint b = tiitg; b < nb; b += nth) {
+            atomic_store_explicit(&hist[b], 0u, memory_order_relaxed);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (int32_t i = tiitg; i < args.n; i += nth) {
+            const uint key = top_k_key(row[i]);
+            if ((key & pmask) == prefix) {
+                atomic_fetch_add_explicit(&hist[(key >> sh) & (nb - 1)], 1u, memory_order_relaxed);
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // the bins from the top: a thread takes bpt of them, in descending order
+        const uint bpt = (nb + nth - 1)/nth;
+
+        uint c[8];
+        uint mine = 0;
+        for (uint j = 0; j < bpt && j < 8; ++j) {
+            const uint d = tiitg*bpt + j;
+            c[j] = d < nb ? atomic_load_explicit(&hist[nb - 1 - d], memory_order_relaxed) : 0u;
+            mine += c[j];
+        }
+
+        const uint pre = simd_prefix_exclusive_sum(mine);
+        if (tiisg == N_SIMDWIDTH - 1) {
+            scan[sgitg] = pre + mine;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint above = pre;
+        for (short s = 0; s < sgitg; ++s) {
+            above += scan[s];
+        }
+        for (uint j = 0; j < bpt && j < 8; ++j) {
+            const uint d = tiitg*bpt + j;
+            if (d < nb && above < (uint) kk && (uint) kk <= above + c[j]) {
+                scan[64] = nb - 1 - d;
+                scan[65] = above;
+            }
+            above += c[j];
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        prefix |= scan[64] << sh;
+        pmask  |= (nb - 1) << sh;
+        kk     -= (int32_t) scan[65];
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // the larger keys go first, then the first kk of the equal ones
+    const uint    T    = prefix;
+    const int32_t n_gt = args.k - kk;
+
+    int32_t base_gt = 0;
+    int32_t base_eq = 0;
+
+    for (int32_t t0 = 0; t0 < args.n; t0 += 8*nth) {
+        const int32_t c0 = t0 + 8*tiitg;
+
+        uint gbits = 0;
+        uint ebits = 0;
+        FOR_UNROLL (short j = 0; j < 8; ++j) {
+            const int32_t i = c0 + j;
+            if (i < args.n) {
+                const uint key = top_k_key(row[i]);
+                gbits |= (key >  T ? 1u : 0u) << j;
+                ebits |= (key == T ? 1u : 0u) << j;
+            }
+        }
+
+        const int32_t ng = popcount(gbits);
+        const int32_t ne = popcount(ebits);
+        const int32_t pg = simd_prefix_exclusive_sum(ng);
+        const int32_t pe = simd_prefix_exclusive_sum(ne);
+
+        if (tiisg == N_SIMDWIDTH - 1) {
+            scan[sgitg]      = pg + ng;
+            scan[32 + sgitg] = pe + ne;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        int32_t bg = 0, tg = 0, be = 0, te = 0;
+        for (short s = 0; s < nsg; ++s) {
+            bg += s < sgitg ? (int32_t) scan[s] : 0;
+            tg += (int32_t) scan[s];
+            be += s < sgitg ? (int32_t) scan[32 + s] : 0;
+            te += (int32_t) scan[32 + s];
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        int32_t og = base_gt + bg + pg;
+        int32_t oe = base_eq + be + pe;
+        FOR_UNROLL (short j = 0; j < 8; ++j) {
+            if (gbits & (1u << j)) {
+                if (og < n_gt) {
+                    out[og] = c0 + j;
+                }
+                ++og;
+            }
+            if (ebits & (1u << j)) {
+                if (oe < kk) {
+                    out[n_gt + oe] = c0 + j;
+                }
+                ++oe;
+            }
+        }
+
+        base_gt += tg;
+        base_eq += te;
+    }
+}
+
+// GGML_OP_TOP_K_MASK: one threadgroup a row. the row is -inf, then the cells of its live picks (a pick whose score is
+// above -inf, or every pick without scores; a pick's cells are its blocks, or the pick itself) and its extra cells
+// take the mask's values. picks and cells out of range are skipped (as ggml_compute_forward_top_k_mask)
+template<typename T>
+kernel void kernel_top_k_mask(
+        constant ggml_metal_kargs_top_k_mask & args,
+        device const char * mask,
+        device const char * top_k,
+        device const char * score,
+        device const char * blocks,
+        device const char * extra,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort3 ntg  [[threads_per_threadgroup]]) {
+    const int32_t i1 = tgpig[0];
+    const int32_t i2 = tgpig[1];
+    const int32_t i3 = tgpig[2];
+
+    const int32_t nth = ntg[0];
+
+    device const T * mrow = (device const T *) (mask + (i1%args.m1)*args.mnb1 + (i2%args.m2)*args.mnb2 + (i3%args.m3)*args.mnb3);
+    device       T * drow = (device       T *) (dst  + i1*args.nb1 + i2*args.nb2 + i3*args.nb3);
+
+    for (int32_t c = tiitg; c < args.n_kv; c += nth) {
+        drow[c] = T(-INFINITY);
+    }
+
+    threadgroup_barrier(mem_flags::mem_device);
+
+    device const char * trow = top_k + i1*args.tnb1 + i2*args.tnb2 + i3*args.tnb3;
+
+    for (int32_t j = tiitg; j < args.n_top; j += nth) {
+        const int32_t p = *(device const int32_t *) (trow + j*args.tnb0);
+        if (p < 0 || p >= args.n_pick) {
+            continue;
+        }
+        if (args.has_score) {
+            // dead: -inf or NaN (read from the bits: fast math may assume neither)
+            const uint u = as_type<uint>(*(device const float *) (score + p*args.snb0 + i1*args.snb1 + i2*args.snb2 + i3*args.snb3));
+            if (u == 0xff800000u || (u & 0x7fffffffu) > 0x7f800000u) {
+                continue;
+            }
+        }
+        if (args.n_blk == 0) {
+            if (p < args.n_kv) {
+                drow[p] = mrow[p];
+            }
+            continue;
+        }
+        for (int32_t kb = 0; kb < args.n_blk; ++kb) {
+            const int32_t c = *(device const int32_t *) (blocks + kb*args.bnb0 + p*args.bnb1);
+            if (c >= 0 && c < args.n_kv) {
+                drow[c] = mrow[c];
+            }
+        }
+    }
+
+    device const char * erow = extra + i1*args.enb1 + i2*args.enb2 + i3*args.enb3;
+
+    for (int32_t j = tiitg; j < args.n_extra; j += nth) {
+        const int32_t c = *(device const int32_t *) (erow + j*args.enb0);
+        if (c >= 0 && c < args.n_kv) {
+            drow[c] = mrow[c];
+        }
+    }
+}
+
+typedef decltype(kernel_top_k_mask<float>) kernel_top_k_mask_t;
+
+template [[host_name("kernel_top_k_mask_f32")]] kernel kernel_top_k_mask_t kernel_top_k_mask<float>;
+template [[host_name("kernel_top_k_mask_f16")]] kernel kernel_top_k_mask_t kernel_top_k_mask<half>;
+
 kernel void kernel_argmax_f32(
         constant ggml_metal_kargs_argmax & args,
         device   const char * src0,
@@ -7789,7 +8181,7 @@ kernel void kernel_flash_attn_ext_sparse(
         FOR_UNROLL (short b = 0; b < B; ++b) {
             const bool ok = c0 + b < c_end;
             ic[b] = cells[ok ? c0 + b : c_begin];
-            mv[b] = ok ? (float) mrow[ic[b]] : -INFINITY;
+            mv[b] = ok ? (float) mrow[ic[b]] : -FLT_MAX; // far below any score: its weight is 0
         }
 
         // the scores of the B cells for each head
