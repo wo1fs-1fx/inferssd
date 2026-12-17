@@ -168,6 +168,16 @@ struct expert_cache {
         returning_bytes = 0;
         ledger.set_returning(0);
     }
+    // A cache a device maps (device_spare) pays for every change of its size: each layer whose range changes is imported
+    // again, which wires its pages again. So it changes size in steps with a band of room between them: a shortage gives
+    // back the room and half the band, and the slots grow back only past the whole band, which stays free. Without it
+    // a system term that read near its floor (macOS, while the kernel's file cache minimum leaves out the file cache)
+    // had the cache give back and take back a few slots every few tokens, each time importing layers again. A
+    // fiftieth of the cache, between 128 MiB and 1 GiB; none where no device maps the slots.
+    uint64_t resize_band() const {
+        if (!device_spare) { return 0; }
+        return std::clamp<uint64_t>(stats.capacity_bytes / 50, 128ull << 20, 1ull << 30);
+    }
     uint64_t cgroup_rejections = 0, system_rejections = 0;
     void count_rejection() {
         cgroup_rejections += last_room.cgroup_shortage != 0;
@@ -722,8 +732,10 @@ struct expert_cache {
         if (state == room_ok) { return true; }
         if (state == room_unreadable || !partial_reclaim || !arena || !stride) { return false; }
         size_t before = enabled_slots();
+        uint64_t band = resize_band() / 2; // the first round's: see resize_band
         while (state == room_pressure && before) {
-            const size_t slots = size_t(std::min<uint64_t>(before, ceil_div(shortage, stride)));
+            const size_t slots = size_t(std::min<uint64_t>(before, ceil_div(add(shortage, band), stride)));
+            band = 0;
             const uint64_t released = stats.released_bytes, short_before = shortage;
             const size_t after = shrink_to(before - std::max<size_t>(slots, 1), true, reason, false);
             if (after >= before) { break; }
@@ -1286,7 +1298,9 @@ struct expert_cache {
         if (stats.budget_bytes == auto_budget) {
             if (check_room(0, nullptr, &surplus) == room_unreadable || !slot_cost_bytes) { return; }
             for (const auto & e : entries) { owed += e.enabled && !e.resident; }
-            const uint64_t room = surplus > metadata_bytes ? (surplus - metadata_bytes) / slot_cost_bytes : 0;
+            // the room past the band (resize_band): a cache a device maps grows back only past it, and keeps it free
+            const uint64_t keep = add(metadata_bytes, resize_band());
+            const uint64_t room = surplus > keep ? (surplus - keep) / slot_cost_bytes : 0;
             more = std::min<uint64_t>(more, room > owed + 1 ? room - owed - 1 : 0);
         }
         enable_to(before + size_t(more));

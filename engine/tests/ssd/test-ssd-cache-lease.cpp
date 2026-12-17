@@ -180,6 +180,20 @@ int main() {
         require(refused);
     }
     {
+        // A cache a device maps changes size in steps with a band of room between them (resize_band): a fiftieth of the
+        // cache, between 128 MiB and 1 GiB; none where no device maps the slots.
+        sink_cache c(configuration);
+        c.stats.capacity_bytes = 44804014080ull; // Qwen3.8 Flash Next's on a 96 GB Mac
+        require(c.resize_band() == 0);
+        c.device_spare = 1;
+        require(c.resize_band() == 44804014080ull / 50);
+        c.stats.capacity_bytes = 1ull << 30;
+        require(c.resize_band() == 128ull << 20);
+        c.stats.capacity_bytes = 200ull << 30;
+        require(c.resize_band() == 1ull << 30);
+        c.stats.capacity_bytes = 0;
+    }
+    {
         // A cache that keeps a stand-in for a device (device_spare: each layer's first slot, never enabled) gives back
         // each layer's highest slots, and the victims below them take their experts, bytes and entries, so that the
         // enabled slots stay one range from the first; the experts evicted are the coldest, as without the device.
