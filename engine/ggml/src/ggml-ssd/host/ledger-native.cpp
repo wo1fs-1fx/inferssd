@@ -17,6 +17,11 @@
 #include <mach/mach.h>
 #include <mach/vm_page_size.h>
 #include <sys/sysctl.h>
+#include <time.h>
+
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #else
 #error "ledger-native is the macOS and Windows budget source; Linux uses ledger.h"
 #endif
@@ -284,6 +289,23 @@ bool available(uint64_t & bytes) {
     }
     bytes = ((free > target ? free - target : 0) + (file > minimum ? file - minimum : 0) + purgeable) *
             uint64_t(vm_kernel_page_size);
+    // SSDTEST_AVAILABLE_LOG: a reading under 4 GiB gives the page counts behind it, at most one line in 100 ms
+    static const bool log = [] {
+        const char * value = std::getenv("SSDTEST_AVAILABLE_LOG");
+        return value && *value && *value != '0';
+    }();
+    if (log && bytes < (4ull << 30)) {
+        static std::atomic<uint64_t> last{0};
+        const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        uint64_t before = last.load();
+        if (now - before > 100000000ull && last.compare_exchange_strong(before, now)) {
+            std::fprintf(stderr,
+                    "[ssd_host_available] t_ms=%llu bytes=%llu free=%llu target=%llu file=%llu minimum=%llu purgeable=%llu page=%llu\n",
+                    (unsigned long long) (now / 1000000ull), (unsigned long long) bytes, (unsigned long long) free,
+                    (unsigned long long) target, (unsigned long long) file, (unsigned long long) minimum,
+                    (unsigned long long) purgeable, (unsigned long long) vm_kernel_page_size);
+        }
+    }
     return true;
 }
 
