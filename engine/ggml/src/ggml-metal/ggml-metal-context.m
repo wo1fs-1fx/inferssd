@@ -617,6 +617,8 @@ static enum ggml_status ggml_metal_graph_compute_gated(ggml_metal_t ctx, struct 
         for (int j = 0; j < 3; ++j) {
             GGML_ASSERT(gate->src[j] && ggml_metal_tensor_is_shared(gate->src[j]) && "a gate's sources the CPU cannot read");
         }
+        // the next layer's predicted experts, which the stop's preload reads
+        GGML_ASSERT((!gate->src[7] || ggml_metal_tensor_is_shared(gate->src[7])) && "a gate's hint the CPU cannot read");
         struct ggml_custom_op_params p;
         memcpy(&p, gate->op_params, sizeof(p));
         p.fun(gate, 0, 1, p.userdata);

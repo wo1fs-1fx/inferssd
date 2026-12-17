@@ -2512,6 +2512,108 @@ struct ssd_cpu_sink {
         }
         return bytes;
     }
+    // The GPU lookup's preload (ssd_cpu_sink_device_preload_begin, _end): at a stop of a decode step at one layer, the
+    // GPU idle, the next layer's predicted experts the RAM cache does not hold get slots of that layer and are read
+    // beside the stopped layer's own reads, then published as prefetched entries before the GPU goes on, so that the
+    // next layer's lookup finds them in its table instead of stopping the step again. Its own ring (a decode run's reads
+    // go through the sink's), made at the first stop.
+    struct stop_preload_state {
+        sink_ring ring;
+        bool ready = false;
+        std::vector<preload_read> batch;
+        size_t next = 0, done = 0, total = 0;
+        unsigned inflight = 0;
+        uint64_t bytes = 0;
+        // since the sink was made: stops that preloaded, experts predicted, held already (or on their way), without a
+        // slot, read and published, failed, bytes read, time waited at the end
+        uint64_t stops = 0, predicted = 0, held = 0, no_slot = 0, published = 0, failed = 0, read_bytes = 0;
+        double wait_us = 0;
+    } stop_preload;
+    static constexpr unsigned stop_preload_depth = 48; // the reads in flight: 16 experts' three roles
+    static constexpr size_t stop_preload_max = 16;     // the experts a stop reads at most
+    // The preload's reads queued, up to its depth in flight.
+    void stop_preload_submit() {
+        auto & p = stop_preload;
+        unsigned queued = 0;
+        for (; p.next < p.total && p.inflight + queued < stop_preload_depth; ++p.next, ++queued) {
+            const auto & r = p.batch[p.next / 3];
+            const auto & source = r.expert.role[p.next % 3];
+            sink_io_value(p.ring.queue({ source.fd_direct, source.offset, source.nbytes }, r.target[p.next % 3], p.next, false));
+        }
+        if (queued) { sink_io_value(p.ring.submit(queued)); p.inflight += queued; }
+    }
+    // The preload's reserved slots back empty (a failure, or a preload that cannot finish).
+    void stop_preload_abandon() {
+        auto & p = stop_preload;
+        for (const auto & r : p.batch) { cache.prefetch_done(r.entry, cache.generation, false, true); }
+        p.batch.clear(); p.next = p.done = p.total = 0; p.inflight = 0;
+    }
+    // Its first half: slots of `layer` for the predicted experts (`ids`, likeliest first) the cache neither holds nor
+    // reads, a free slot first, else the coldest, none of the predicted ones a victim, at most stop_preload_max; their
+    // reads started. A reserved slot is inflight, invisible to lookups and allocation, until the second half. Returns
+    // the experts being read.
+    int device_preload_begin(int32_t layer, const int32_t * ids, int n) {
+        auto & p = stop_preload;
+        if (!p.batch.empty()) { stop_preload_abandon(); }
+        p.next = p.done = p.total = 0; p.inflight = 0; p.bytes = 0;
+        if (!ids || n <= 0 || !cache.arena || !cache.stride || cache.paused || index_of(layer) < 0) { return 0; }
+        if (!p.ready) { sink_io_value(p.ring.init(stop_preload_depth, false)); p.ready = true; }
+        std::vector<uint8_t> keep(size_t(layout.experts), 0);
+        for (int i = 0; i < n; ++i) { if (ids[i] >= 0 && ids[i] < layout.experts) { keep[size_t(ids[i])] = 1; } }
+        for (int i = 0; i < n && p.batch.size() < stop_preload_max; ++i) {
+            if (ids[i] < 0 || ids[i] >= layout.experts) { continue; }
+            ++p.predicted;
+            preload_read r;
+            if (!preload_resolve(layer, ids[i], r)) { continue; }
+            r.entry = cache.prefetch_reserve(layer, ids[i], r.expert.role, &keep);
+            if (r.entry == -2) { ++p.held; continue; }
+            if (r.entry < 0) { ++p.no_slot; continue; }
+            for (int role = 0; role < 3; ++role) { r.target[role] = cache.data(r.entry, role); }
+            p.batch.push_back(r);
+        }
+        if (p.batch.empty()) { return 0; }
+        ++p.stops;
+        p.total = 3 * p.batch.size();
+        try { stop_preload_submit(); } catch (...) { stop_preload_abandon(); throw; }
+        return int(p.batch.size());
+    }
+    // Its second half: the reads waited for (each checked as the load's preload checks it) and the experts published
+    // as prefetched entries, so that the lookup's next table of the layer finds them and a use of one counts as a
+    // prefetch hit. Returns the experts published.
+    int device_preload_end() {
+        auto & p = stop_preload;
+        if (p.batch.empty()) { return 0; }
+        const auto start = sink_clock::now();
+        try {
+            while (p.done < p.total) {
+                stop_preload_submit();
+                sink_completion cqe;
+                bool popped = sink_io_value(p.ring.pop(cqe));
+                if (!popped) { sink_io_value(p.ring.wait()); popped = sink_io_value(p.ring.pop(cqe)); }
+                while (popped) {
+                    if (cqe.user_data >= p.total || !p.inflight) { throw std::runtime_error("invalid CPU sink stop preload CQE"); }
+                    --p.inflight; ++p.done;
+                    auto & r = p.batch[size_t(cqe.user_data / 3)];
+                    const auto & range = r.expert.role[cqe.user_data % 3];
+                    const size_t required = range.payload_nbytes ? range.data_offset + range.payload_nbytes : range.nbytes;
+                    if (cqe.res < 0 || size_t(cqe.res) < required || size_t(cqe.res) > range.nbytes) { r.failed = true; }
+                    else { r.ready |= 1u << (cqe.user_data % 3); p.bytes += uint64_t(cqe.res); }
+                    popped = sink_io_value(p.ring.pop(cqe));
+                }
+            }
+        } catch (...) { stop_preload_abandon(); throw; }
+        int published = 0;
+        for (const auto & r : p.batch) {
+            const bool ok = !r.failed && r.ready == 7u;
+            cache.prefetch_done(r.entry, cache.generation, ok, true);
+            if (ok) { ++published; } else { ++p.failed; }
+        }
+        p.published += uint64_t(published);
+        p.read_bytes += p.bytes;
+        p.wait_us += elapsed_us(start);
+        p.batch.clear(); p.next = p.done = p.total = 0;
+        return published;
+    }
     // The ledger's floor moves with the file reserve on unified memory; the GPU tier keeps it free.
     void refresh_floor(const char * reason) {
         auto & ledger = cache.ledger;
@@ -5663,6 +5765,33 @@ extern "C" void ssd_cpu_sink_device_touch(struct ssd_cpu_sink * sink, int32_t la
     sink->cache.touch(layer, ids, n);
 }
 
+// The GPU lookup's preload at a stop (cpu-sink.h): its first half, then its second, which waits and publishes.
+extern "C" bool ssd_cpu_sink_device_preload_begin(struct ssd_cpu_sink * sink, int32_t layer, const int32_t * ids, int n,
+        int * started, char * error, size_t error_size) {
+    sink_error(error, error_size, "");
+    if (started) { *started = 0; }
+    if (!sink) { sink_error(error, error_size, "null CPU sink"); return false; }
+    try {
+        std::lock_guard<sink_run_mutex> serial(sink->run_mutex); sink->prefetch_drain();
+        const int n_started = sink->device_preload_begin(layer, ids, n);
+        if (started) { *started = n_started; }
+        return true;
+    } catch (const std::exception & e) { sink_error(error, error_size, e.what()); return false; }
+}
+
+extern "C" bool ssd_cpu_sink_device_preload_end(struct ssd_cpu_sink * sink, int * published, char * error,
+        size_t error_size) {
+    sink_error(error, error_size, "");
+    if (published) { *published = 0; }
+    if (!sink) { sink_error(error, error_size, "null CPU sink"); return false; }
+    try {
+        std::lock_guard<sink_run_mutex> serial(sink->run_mutex);
+        const int n_published = sink->device_preload_end();
+        if (published) { *published = n_published; }
+        return true;
+    } catch (const std::exception & e) { sink_error(error, error_size, e.what()); return false; }
+}
+
 extern "C" void ssd_cpu_sink_device_report(struct ssd_cpu_sink * sink) {
     if (!sink) { return; }
     const auto & d = sink->device_stats;
@@ -5673,6 +5802,13 @@ extern "C" void ssd_cpu_sink_device_report(struct ssd_cpu_sink * sink) {
         (unsigned long long) d.unsupported, (unsigned long long) d.tier, (unsigned long long) d.outside,
         (unsigned long long) d.ring, (unsigned long long) d.admissions, (unsigned long long) d.prefetch_waits,
         d.wait_us / 1e3, (unsigned long long) sink->arena_generation.load());
+    const auto & p = sink->stop_preload;
+    if (p.stops || p.predicted) {
+        std::fprintf(stderr, "[ssd_device_run] stop_preload stops=%llu predicted=%llu held=%llu no_slot=%llu published=%llu "
+            "failed=%llu read_bytes=%llu wait_ms=%.1f\n", (unsigned long long) p.stops, (unsigned long long) p.predicted,
+            (unsigned long long) p.held, (unsigned long long) p.no_slot, (unsigned long long) p.published,
+            (unsigned long long) p.failed, (unsigned long long) p.read_bytes, p.wait_us / 1e3);
+    }
 }
 
 extern "C" bool ssd_cpu_sink_run_rows(

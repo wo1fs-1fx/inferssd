@@ -11,7 +11,8 @@
 // borrow it only while that backend stays loaded, just as for its other procs.
 namespace ssd { namespace cpu {
 struct api_v2 {
-    uint32_t version;   // 13: a device that looks the experts up itself (device_table, device_touch)
+    uint32_t version;   // 14: a device that looks the experts up itself (device_table, device_touch) and preloads at a
+                        // stop (device_preload_begin, _end)
     size_t size;
     decltype(&create_configured) create;
     decltype(&ssd_cpu_sink_run) run;
@@ -48,12 +49,14 @@ struct api_v2 {
     decltype(&ssd_cpu_sink_device_report) device_report;
     decltype(&ssd_cpu_sink_device_table) device_table;
     decltype(&ssd_cpu_sink_device_touch) device_touch;
+    decltype(&ssd_cpu_sink_device_preload_begin) device_preload_begin;
+    decltype(&ssd_cpu_sink_device_preload_end) device_preload_end;
 };
 using get_api_v2 = const api_v2 * (*)();
 
 // Check the prefix before accessing members from a possibly different build.
 inline bool valid(const api_v2 * api) noexcept {
-    return api && api->version == 13 && api->size == sizeof(api_v2) &&
+    return api && api->version == 14 && api->size == sizeof(api_v2) &&
         api->runtime_services_size == sizeof(runtime_services) &&
         api->create &&
         api->run &&
@@ -75,6 +78,7 @@ inline bool valid(const api_v2 * api) noexcept {
         api->prefill_run_activation &&
         api->prefill_destroy &&
         api->take_room && api->attach_services && api->vram_reserve_pass && api->run_rows &&
-        api->resolve_rows && api->arena_layer && api->device_report && api->device_table && api->device_touch;
+        api->resolve_rows && api->arena_layer && api->device_report && api->device_table && api->device_touch &&
+        api->device_preload_begin && api->device_preload_end;
 }
 } } // namespace ssd::cpu

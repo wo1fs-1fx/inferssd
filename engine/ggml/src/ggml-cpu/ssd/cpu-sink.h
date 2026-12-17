@@ -234,6 +234,15 @@ GGML_BACKEND_API bool ssd_cpu_sink_device_table(struct ssd_cpu_sink * sink, int3
 // The experts a device found in the RAM cache itself (a gate's usage log; dropped routes -1): counted as a run's hits
 // are, the token's selection once a layer, so that the cache's policy keeps them.
 GGML_BACKEND_API void ssd_cpu_sink_device_touch(struct ssd_cpu_sink * sink, int32_t layer, const int32_t * ids, int n);
+// The GPU lookup's preload at a stop, the GPU idle: layer `layer`'s predicted experts (ids, likeliest first) the RAM
+// cache neither holds nor reads get slots of that layer (a free one first, else the coldest; none of the predicted ones
+// a victim; 16 at most), and their reads start (*started: how many), to run beside the stopped layer's own resolve;
+// _end waits for them and publishes them as prefetched entries (*published: how many landed), after which the layer's
+// table (ssd_cpu_sink_device_table) finds them. False with error on a failure, the reserved slots given back empty.
+GGML_BACKEND_API bool ssd_cpu_sink_device_preload_begin(struct ssd_cpu_sink * sink, int32_t layer, const int32_t * ids,
+        int n, int * started, char * error, size_t error_size);
+GGML_BACKEND_API bool ssd_cpu_sink_device_preload_end(struct ssd_cpu_sink * sink, int * published, char * error,
+        size_t error_size);
 
 GGML_BACKEND_API bool ssd_cpu_sink_run_rows(
         struct ssd_cpu_sink * sink, int32_t layer, const float * input,

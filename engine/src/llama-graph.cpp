@@ -1667,8 +1667,9 @@ llama_expert_gating_func_type gating_op,
     if (!cpu_sink_runtime || !next_gate_inp || !cpu_sink_runtime->can_prefetch_after(il) || !(cpu_sink_prefill ? cpu_sink_prefill_hint : cpu_sink_decode)) {
         return nullptr;
     }
-    // the GPU lookup's decode steps have no prefetch (its gates do not hand hints on)
-    if (cpu_sink_decode && !cpu_sink_prefill && llama_ssd_metal_gate_wanted()) {
+    // the GPU lookup's decode steps hand the hint to their gates only for the preload at a stop
+    // (llama_ssd_metal_gate_preload_wanted): the prefetcher, which evicts while the GPU runs, does not take it
+    if (cpu_sink_decode && !cpu_sink_prefill && llama_ssd_metal_gate_wanted() && !llama_ssd_metal_gate_preload_wanted()) {
         return nullptr;
     }
     // a router that reads the stream as it is has no norm of its own
@@ -2135,16 +2136,20 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 ggml_tensor * offsets = nullptr;
                 if (gated) {
                     node->gated = true;
+                    node->metal = metal;
                     node->gate = ggml_ssd_gate_info { GGML_SSD_GATE_MAGIC, il, int32_t(n_expert), il, metal->usage_stride };
+                    // the next layer's predicted experts last, for the preload at a stop (the GPU does not read them)
+                    ggml_tensor * hint = llama_ssd_metal_gate_preload_wanted() ? cpu_sink_prefetch_hint : nullptr;
                     ggml_tensor * gargs[] = {
                         ggml_cont(ctx0, cur), ggml_cont(ctx0, selected_experts), ggml_cont(ctx0, weights),
                         metal->table, state->weights, state->cpu_part, metal->usage,
+                        hint ? ggml_cont(ctx0, hint) : nullptr,
                     };
                     cb(gargs[0], "ffn_moe_cpu_sink_in", il);
                     cb(gargs[1], "ffn_moe_cpu_sink_ids", il);
                     cb(gargs[2], "ffn_moe_cpu_sink_weights", il);
                     offsets = ggml_custom_4d(ctx0, GGML_TYPE_I32, n_expert_used, n_tokens, 3, 1,
-                        gargs, 7, llama_ssd_metal_resolve_compute, GGML_N_TASKS_MAX, node.get());
+                        gargs, hint ? 8 : 7, llama_ssd_metal_resolve_compute, GGML_N_TASKS_MAX, node.get());
                     res->metal_resolve_nodes.emplace_back(std::move(node));
                     cb(offsets, "ffn_moe_gate", il);
                 } else {

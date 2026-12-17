@@ -82,6 +82,8 @@ struct llama_ssd_cpu_sink_runtime {
     decltype(&ssd_cpu_sink_device_report) device_report = nullptr;
     decltype(&ssd_cpu_sink_device_table) device_table = nullptr;
     decltype(&ssd_cpu_sink_device_touch) device_touch = nullptr;
+    decltype(&ssd_cpu_sink_device_preload_begin) device_preload_begin = nullptr;
+    decltype(&ssd_cpu_sink_device_preload_end) device_preload_end = nullptr;
     bool sequence_known = false;
     llama_seq_id sequence = 0;
     bool cache_decode_active = false;
@@ -174,6 +176,8 @@ struct llama_ssd_cpu_sink_runtime {
         device_report = cpu_api->device_report;
         device_table = cpu_api->device_table;
         device_touch = cpu_api->device_touch;
+        device_preload_begin = cpu_api->device_preload_begin;
+        device_preload_end = cpu_api->device_preload_end;
         constexpr int ring_experts = 8;
         char error[512] = {};
         sink = create(&settings, &services, layout.abi(), error, sizeof(error));
@@ -381,6 +385,15 @@ inline bool llama_ssd_metal_experts_wanted() {
 inline bool llama_ssd_metal_gate_wanted() {
     return llama_ssd_metal_experts_wanted() && ggml_ssd_gate_wanted();
 }
+// With the lookup, a stop also reads the next layer's predicted experts beside its own and puts them in that layer's
+// table before the GPU goes on, unless SSDTEST_METAL_GATE_PRELOAD=0.
+inline bool llama_ssd_metal_gate_preload_wanted() {
+    static const bool off = [] {
+        const char * v = getenv("SSDTEST_METAL_GATE_PRELOAD");
+        return v && atoi(v) == 0 && v[0] == '0';
+    }();
+    return llama_ssd_metal_gate_wanted() && !off;
+}
 
 struct llama_ssd_metal_layer {
     const char * base = nullptr;   // the import: the layer's slots in the arena (ssd_cpu_sink_arena_layer)
@@ -393,9 +406,11 @@ struct llama_ssd_metal_layer {
     uint64_t table_version = 0;       // the GPU lookup's table of this layer: the state it was made from
 };
 
+struct llama_ssd_metal_experts;
 struct llama_ssd_metal_resolve_node {
     ggml_ssd_gate_info gate = {};     // first: a gate's userdata starts with it (ggml-ssd-gate.h)
     bool gated = false;               // a gate: its sources after the routes' weights are the GPU lookup's
+    llama_ssd_metal_experts * metal = nullptr; // a gate's: the tables its preload makes again (src[7], the next layer's hint)
     llama_ssd_cpu_sink_runtime * runtime = nullptr;
     llama_ssd_metal_layer * state = nullptr;
     int layer = -1;
@@ -511,22 +526,27 @@ struct llama_ssd_metal_experts {
     // Before a decode step (the GPU idle): each imported layer's table, where its import or its slots changed.
     void refresh_tables(llama_ssd_cpu_sink_runtime & runtime) {
         if (!table || !runtime.sink || !runtime.device_table) { return; }
-        for (size_t id = 0; id < layers.size() && int32_t(id) < table_layers; ++id) {
-            auto & l = layers[id];
-            int32_t * rows = static_cast<int32_t *>(table->data) + size_t(id) * size_t(table_experts) * 3;
-            if (!l || !l->buffer) {
-                if (l && l->table_version) { std::fill(rows, rows + size_t(table_experts) * 3, -1); l->table_version = 0; }
-                continue;
-            }
-            ssd_cpu_sink_device device = {};
-            device.base = l->base;
-            device.bytes = l->bytes;
-            device.generation = l->generation;
-            device.align = align;
-            for (int r = 0; r < 3; ++r) { device.spare[r] = l->spare[r]; }
-            if (runtime.device_table(runtime.sink, int32_t(id), &device, rows, table_experts, &l->table_version)) {
-                ++tables_made;
-            }
+        for (size_t id = 0; id < layers.size() && int32_t(id) < table_layers; ++id) { refresh_table(runtime, int32_t(id)); }
+    }
+    // One layer's (the GPU idle: before a step, or at a stop after a preload into that layer's slots).
+    void refresh_table(llama_ssd_cpu_sink_runtime & runtime, int32_t id) {
+        if (!table || !runtime.sink || !runtime.device_table || id < 0 || size_t(id) >= layers.size() || id >= table_layers) {
+            return;
+        }
+        auto & l = layers[size_t(id)];
+        int32_t * rows = static_cast<int32_t *>(table->data) + size_t(id) * size_t(table_experts) * 3;
+        if (!l || !l->buffer) {
+            if (l && l->table_version) { std::fill(rows, rows + size_t(table_experts) * 3, -1); l->table_version = 0; }
+            return;
+        }
+        ssd_cpu_sink_device device = {};
+        device.base = l->base;
+        device.bytes = l->bytes;
+        device.generation = l->generation;
+        device.align = align;
+        for (int r = 0; r < 3; ++r) { device.spare[r] = l->spare[r]; }
+        if (runtime.device_table(runtime.sink, id, &device, rows, table_experts, &l->table_version)) {
+            ++tables_made;
         }
     }
 
@@ -1039,6 +1059,28 @@ inline void llama_ssd_metal_resolve_compute(ggml_tensor * dst, int ith, int nth,
         }
         runtime.prefetch_hint(runtime.sink, node.layer + 1, merged, n);
     }
+    // A gate's stop: the next layer's predicted experts (src[7], every row's likeliest first) the cache does not hold
+    // are read into its slots beside this layer's own reads; once both are in, that layer's table is made again, so that
+    // its gate finds them instead of stopping the step again (llama_ssd_metal_gate_preload_wanted).
+    int preloading = 0;
+    if (const ggml_tensor * hint = node.gated && node.metal ? dst->src[7] : nullptr;
+            hint && runtime.device_preload_begin && runtime.device_preload_end) {
+        GGML_ASSERT(hint->type == GGML_TYPE_I32 && ggml_is_contiguous(hint) && ggml_nelements(hint) % ntokens == 0);
+        const auto * predicted = static_cast<const int32_t *>(hint->data);
+        const int per_row = static_cast<int>(ggml_nelements(hint) / ntokens);
+        int32_t merged[64];
+        int n = 0;
+        for (int rank = 0; rank < per_row && n < 64; ++rank) {
+            for (int r = 0; r < ntokens && n < 64; ++r) {
+                const int32_t expert = predicted[size_t(r) * per_row + rank];
+                if (std::find(merged, merged + n, expert) == merged + n) { merged[n++] = expert; }
+            }
+        }
+        char perror[512] = {};
+        if (!runtime.device_preload_begin(runtime.sink, node.layer + 1, merged, n, &preloading, perror, sizeof(perror))) {
+            GGML_ABORT("CPU sink layer=%d could not preload the next layer's experts: %s", node.layer, perror);
+        }
+    }
     if (ssdtl) { ggml_ssdtl_add(GGML_SSDTL_SINK, node.layer, 22, 0, 0, 0); }
     llama_ssd_metal_layer & l = *node.state;
     ssd_cpu_sink_device device = {};
@@ -1058,6 +1100,14 @@ inline void llama_ssd_metal_resolve_compute(ggml_tensor * dst, int ith, int nth,
     if (!ok) {
         GGML_ABORT("CPU sink layer=%d failed to resolve for the GPU: %s read_errors=%" PRIu64 "; output discarded",
             node.layer, error, stats.read_errors);
+    }
+    if (preloading) {
+        int published = 0;
+        char perror[512] = {};
+        if (!runtime.device_preload_end(runtime.sink, &published, perror, sizeof(perror))) {
+            GGML_ABORT("CPU sink layer=%d could not preload the next layer's experts: %s", node.layer, perror);
+        }
+        if (published) { node.metal->refresh_table(runtime, node.layer + 1); }
     }
     runtime.calls++;
     runtime.read_requests += stats.read_requests;
