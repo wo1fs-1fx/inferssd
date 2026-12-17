@@ -9,6 +9,8 @@
 #import "ggml-ssd-gate.h"
 #import "ggml-metal.h"
 
+#define GGML_METAL_GATED_RECORDINGS 16
+
 #import <Foundation/Foundation.h>
 
 #import <Metal/Metal.h>
@@ -98,13 +100,14 @@ struct ggml_metal {
     bool has_error;
 
     // the GPU expert lookup (ggml-ssd-gate.h): decode steps recorded once each and run again while their graph and the
-    // Metal buffers stay as they were (the least recently run goes)
+    // Metal buffers stay as they were (the least recently run goes): a draft head's verifications have from 1 to 8 rows,
+    // each a graph of its own, and its own step another
     struct {
         uint64_t signature;
         unsigned long long buffers;
         uint64_t used;
         ggml_metal_encoder_t enc;
-    } gated[4];
+    } gated[GGML_METAL_GATED_RECORDINGS];
     uint64_t gated_clock;
     uint64_t gated_steps, gated_records, gated_stops, gated_runs;
 };
@@ -222,7 +225,7 @@ void ggml_metal_free(ggml_metal_t ctx) {
             (unsigned long long) ctx->gated_steps, (unsigned long long) ctx->gated_records,
             (unsigned long long) ctx->gated_stops, (unsigned long long) ctx->gated_runs);
     }
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < GGML_METAL_GATED_RECORDINGS; ++i) {
         if (ctx->gated[i].enc) {
             ggml_metal_encoder_free(ctx->gated[i].enc);
             ctx->gated[i].enc = NULL;
@@ -540,12 +543,12 @@ static enum ggml_status ggml_metal_graph_compute_gated(ggml_metal_t ctx, struct 
     const uint64_t sig = ggml_metal_graph_signature(gf);
     const unsigned long long bufs = ggml_metal_buffers_changed();
     int slot = -1;
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < GGML_METAL_GATED_RECORDINGS; ++i) {
         if (ctx->gated[i].enc && ctx->gated[i].signature == sig && ctx->gated[i].buffers == bufs) { slot = i; break; }
     }
     if (slot < 0) {
         slot = 0;
-        for (int i = 1; i < 4; ++i) {
+        for (int i = 1; i < GGML_METAL_GATED_RECORDINGS; ++i) {
             if (!ctx->gated[i].enc || (ctx->gated[slot].enc && ctx->gated[i].used < ctx->gated[slot].used)) { slot = i; }
         }
         if (ctx->gated[slot].enc) {
