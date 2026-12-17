@@ -1682,8 +1682,19 @@ llama_expert_gating_func_type gating_op,
         probs = ggml_add(ctx0, probs, next_exp_probs_b);
     }
     // every rank the next router selects: the sink reads the first prefetch.depth of them and keeps
-    // statistics of all (a full sort, so the first k are the same at any width)
-    ggml_tensor * hint = ggml_argsort_top_k(ctx0, probs, int(std::min<int64_t>(hparams.n_expert_used, n_expert)));
+    // statistics of all (a full sort, so the first k are the same at any width). A decode step's hint may rank more
+    // (SSDTEST_PREFETCH_WIDTH, a local test build: that many times the experts a token selects), as the next router's
+    // picks from the stream as it will be are not always among the first ranks from the stream as it is; the sink's
+    // value rule reads only the ranks whose reads pay (a prompt pass's lookahead takes at most 16 ranks).
+    int64_t width = hparams.n_expert_used;
+    if (!cpu_sink_prefill) {
+        static const int factor = [] {
+            const char * v = getenv("SSDTEST_PREFETCH_WIDTH");
+            return v && atoi(v) > 1 ? std::min(atoi(v), 8) : 1;
+        }();
+        width *= factor;
+    }
+    ggml_tensor * hint = ggml_argsort_top_k(ctx0, probs, int(std::min<int64_t>(width, n_expert)));
     cb(hint, "ffn_moe_prefetch_hint", il);
     return hint;
 }
