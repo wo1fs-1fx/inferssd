@@ -7,6 +7,7 @@
 #include <Metal/Metal.h>
 
 #include <stdatomic.h>
+#include <pthread.h>
 #include <sys/mman.h>
 
 #ifndef TARGET_OS_VISION
@@ -411,7 +412,17 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
         }
 
         id<MTLDevice> device = ggml_metal_device_get_obj(lib->dev);
-        id<MTLComputePipelineState> obj = [device newComputePipelineStateWithFunction:mtl_function error:&error];
+        id<MTLComputePipelineState> obj = nil;
+        if (ggml_metal_icb_mode()) {
+            // a pipeline an indirect command buffer's command can use (ggml_metal_encoder in ICB mode)
+            MTLComputePipelineDescriptor * pdesc = [[MTLComputePipelineDescriptor alloc] init];
+            pdesc.computeFunction = mtl_function;
+            pdesc.supportIndirectCommandBuffers = YES;
+            obj = [device newComputePipelineStateWithDescriptor:pdesc options:MTLPipelineOptionNone reflection:nil error:&error];
+            [pdesc release];
+        } else {
+            obj = [device newComputePipelineStateWithFunction:mtl_function error:&error];
+        }
 
         [mtl_function release];
 
@@ -456,9 +467,135 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
 // MTLComputeCommandEncoder wrapper
 //
 
+// ICB mode (SSDTEST_METAL_ICB=1, a local test build): an encoder records its dispatches as the commands of an indirect
+// command buffer and runs them in one go when it ends (executeCommandsInBuffer), rather than dispatching each to the
+// compute encoder. On this Mac a dependent dispatch from an ICB costs the GPU 2.5-2.9 us where one encoded directly
+// costs 3.0-3.3, and recording one costs the CPU 0.06 us where encoding one costs 0.29; and the GPU can switch an ICB's
+// commands off (a command reset costs 0.2 us; an execution range of length 0, about 6 us a range), which is what a
+// decode step that looks its experts up on the GPU needs to stop at a layer whose experts are not all cached. A command
+// cannot take setBytes: each set_bytes goes into an argument buffer beside the ICB, bound at its offset. An ICB, with
+// its argument buffer, is taken from a pool when the encoder starts and goes back, its commands reset, when the command
+// buffer it ran in completes. The buffers the commands use are declared resident (useResources) where the ICB runs.
+int ggml_metal_icb_mode(void) {
+    static int mode = -1;
+    if (mode < 0) {
+        const char * v = getenv("SSDTEST_METAL_ICB");
+        mode = v && atoi(v) > 0 ? 1 : 0;
+    }
+    return mode;
+}
+
+enum {
+    GGML_METAL_ICB_BINDS = 16,  // buffer indices a command binds (the ops use 0-7)
+    GGML_METAL_ICB_TGMEM = 2,   // threadgroup memory indices (the ops use 0)
+};
+
+struct ggml_metal_icb_block {
+    id<MTLIndirectCommandBuffer> icb;
+    id<MTLBuffer> args;          // set_bytes' data, each at a multiple of 256 bytes
+    NSUInteger capacity;         // commands
+    size_t args_size;
+    NSUInteger used;             // commands its last encoder recorded (reset when it comes back)
+};
+
+static pthread_mutex_t ggml_metal_icb_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct ggml_metal_icb_block * ggml_metal_icb_free_list[256];
+static int ggml_metal_icb_n_free = 0;
+
+static struct ggml_metal_icb_block * ggml_metal_icb_take(id<MTLDevice> device) {
+    pthread_mutex_lock(&ggml_metal_icb_lock);
+    struct ggml_metal_icb_block * b = ggml_metal_icb_n_free > 0 ? ggml_metal_icb_free_list[--ggml_metal_icb_n_free] : NULL;
+    pthread_mutex_unlock(&ggml_metal_icb_lock);
+    if (b) {
+        return b;
+    }
+    static NSUInteger capacity = 0;
+    static size_t args_size = 0;
+    if (!capacity) {
+        const char * v = getenv("SSDTEST_METAL_ICB_COMMANDS");
+        capacity = v && atoi(v) > 0 ? (NSUInteger) atoi(v) : 16384;
+        args_size = capacity * 512;
+    }
+    b = calloc(1, sizeof(struct ggml_metal_icb_block));
+    MTLIndirectCommandBufferDescriptor * desc = [[MTLIndirectCommandBufferDescriptor alloc] init];
+    desc.commandTypes = MTLIndirectCommandTypeConcurrentDispatch;
+    desc.inheritBuffers = NO;
+    desc.inheritPipelineState = NO;
+    desc.maxKernelBufferBindCount = GGML_METAL_ICB_BINDS;
+    if (@available(macOS 14.0, iOS 17.0, *)) {
+        desc.maxKernelThreadgroupMemoryBindCount = GGML_METAL_ICB_TGMEM;
+    }
+    b->capacity = capacity;
+    b->icb = [device newIndirectCommandBufferWithDescriptor:desc maxCommandCount:capacity options:MTLResourceStorageModeShared];
+    [desc release];
+    b->args_size = args_size;
+    b->args = [device newBufferWithLength:args_size options:MTLResourceStorageModeShared];
+    GGML_ASSERT(b->icb && b->args && "an indirect command buffer for ICB mode");
+    return b;
+}
+
+static void ggml_metal_icb_give_back(struct ggml_metal_icb_block * b) {
+    if (b->used) {
+        [b->icb resetWithRange:NSMakeRange(0, b->used)];
+        b->used = 0;
+    }
+    pthread_mutex_lock(&ggml_metal_icb_lock);
+    if (ggml_metal_icb_n_free < (int) (sizeof(ggml_metal_icb_free_list) / sizeof(ggml_metal_icb_free_list[0]))) {
+        ggml_metal_icb_free_list[ggml_metal_icb_n_free++] = b;
+        b = NULL;
+    }
+    pthread_mutex_unlock(&ggml_metal_icb_lock);
+    if (b) {
+        [b->icb release];
+        [b->args release];
+        free(b);
+    }
+}
+
 struct ggml_metal_encoder {
     id<MTLComputeCommandEncoder> obj;
+
+    // ICB mode: what the next command is recorded with, as a compute encoder keeps it between dispatches
+    struct ggml_metal_icb_block * icb;
+    bool concurrent;
+    bool barrier;                                   // the next command waits for every earlier one
+    id<MTLComputePipelineState> pipeline;
+    id<MTLBuffer> bind_buf[GGML_METAL_ICB_BINDS];
+    NSUInteger    bind_off[GGML_METAL_ICB_BINDS];
+    uint32_t bound;                                 // the indices bound
+    NSUInteger tgmem[GGML_METAL_ICB_TGMEM];
+    uint32_t tgmem_set;
+    NSUInteger n;                                   // commands recorded
+    size_t args_used;
+    // the distinct buffers the commands bind (open addressing on the pointer), declared resident where the ICB runs
+    void ** used;
+    int n_used, used_cap;
 };
+
+static void ggml_metal_encoder_use(ggml_metal_encoder_t e, id<MTLBuffer> buf) {
+    if (!buf) {
+        return;
+    }
+    if (2 * (e->n_used + 1) > e->used_cap) {
+        const int cap = e->used_cap ? 2 * e->used_cap : 256;
+        void ** next = calloc(cap, sizeof(void *));
+        for (int i = 0; i < e->used_cap; ++i) {
+            void * p = e->used ? e->used[i] : NULL;
+            if (!p) { continue; }
+            size_t h = ((uintptr_t) p >> 4) * 0x9E3779B97F4A7C15ull;
+            for (size_t j = h % cap;; j = (j + 1) % cap) { if (!next[j]) { next[j] = p; break; } }
+        }
+        free(e->used);
+        e->used = next;
+        e->used_cap = cap;
+    }
+    void * p = (void *) buf;
+    size_t h = ((uintptr_t) p >> 4) * 0x9E3779B97F4A7C15ull;
+    for (size_t j = h % e->used_cap;; j = (j + 1) % e->used_cap) {
+        if (e->used[j] == p) { return; }
+        if (!e->used[j]) { e->used[j] = p; ++e->n_used; return; }
+    }
+}
 
 ggml_metal_encoder_t ggml_metal_encoder_init(ggml_metal_cmd_buf_t cmd_buf_raw, bool concurrent) {
     ggml_metal_encoder_t res = calloc(1, sizeof(struct ggml_metal_encoder));
@@ -473,35 +610,84 @@ ggml_metal_encoder_t ggml_metal_encoder_init(ggml_metal_cmd_buf_t cmd_buf_raw, b
 
     [res->obj retain];
 
+    if (ggml_metal_icb_mode()) {
+        struct ggml_metal_icb_block * b = ggml_metal_icb_take(cmd_buf.device);
+        res->icb = b;
+        res->concurrent = concurrent;
+        // back to the pool once the GPU has run the commands (the handler is added before the commit)
+        [cmd_buf addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+            (void) cb;
+            ggml_metal_icb_give_back(b);
+        }];
+    }
+
     return res;
 }
 
 void ggml_metal_encoder_free(ggml_metal_encoder_t encoder) {
     [encoder->obj release];
+    free(encoder->used);
     free(encoder);
 }
 
 void ggml_metal_encoder_debug_group_push(ggml_metal_encoder_t encoder, const char * name) {
+    if (encoder->icb) {
+        return;
+    }
     [encoder->obj pushDebugGroup:[NSString stringWithCString:name encoding:NSUTF8StringEncoding]];
 }
 
 void ggml_metal_encoder_debug_group_pop (ggml_metal_encoder_t encoder) {
+    if (encoder->icb) {
+        return;
+    }
     [encoder->obj popDebugGroup];
 }
 
 void ggml_metal_encoder_set_pipeline(ggml_metal_encoder_t encoder, struct ggml_metal_pipeline_with_params pipeline) {
+    if (encoder->icb) {
+        encoder->pipeline = pipeline.pipeline->obj;
+        return;
+    }
     [encoder->obj setComputePipelineState:pipeline.pipeline->obj];
 }
 
 void ggml_metal_encoder_set_bytes(ggml_metal_encoder_t encoder, void * data, size_t size, int idx) {
+    if (encoder->icb) {
+        struct ggml_metal_icb_block * b = encoder->icb;
+        GGML_ASSERT(idx >= 0 && idx < GGML_METAL_ICB_BINDS);
+        const size_t off = (encoder->args_used + 255) & ~(size_t) 255;
+        GGML_ASSERT(off + size <= b->args_size && "ICB mode: the argument buffer is full (SSDTEST_METAL_ICB_COMMANDS)");
+        memcpy((char *) b->args.contents + off, data, size);
+        encoder->args_used = off + size;
+        encoder->bind_buf[idx] = b->args;
+        encoder->bind_off[idx] = off;
+        encoder->bound |= 1u << idx;
+        return;
+    }
     [encoder->obj setBytes:data length:size atIndex:idx];
 }
 
 void ggml_metal_encoder_set_buffer(ggml_metal_encoder_t encoder, struct ggml_metal_buffer_id buffer, int idx) {
+    if (encoder->icb) {
+        GGML_ASSERT(idx >= 0 && idx < GGML_METAL_ICB_BINDS);
+        id<MTLBuffer> buf = (id<MTLBuffer>) buffer.metal;
+        encoder->bind_buf[idx] = buf;
+        encoder->bind_off[idx] = buffer.offs;
+        encoder->bound |= 1u << idx;
+        ggml_metal_encoder_use(encoder, buf);
+        return;
+    }
     [encoder->obj setBuffer:buffer.metal offset:buffer.offs atIndex:idx];
 }
 
 void ggml_metal_encoder_set_threadgroup_memory_size(ggml_metal_encoder_t encoder, size_t size, int idx) {
+    if (encoder->icb) {
+        GGML_ASSERT(idx >= 0 && idx < GGML_METAL_ICB_TGMEM);
+        encoder->tgmem[idx] = size;
+        encoder->tgmem_set |= 1u << idx;
+        return;
+    }
     [encoder->obj setThreadgroupMemoryLength:size atIndex:idx];
 }
 
@@ -513,14 +699,57 @@ void ggml_metal_encoder_dispatch_threadgroups(ggml_metal_encoder_t encoder, int 
                 (uint64_t) (uint32_t) tg1*(uint32_t) tptg1 < (1ull << 32) &&
                 (uint64_t) (uint32_t) tg2*(uint32_t) tptg2 < (1ull << 32) &&
                 tg0 >= 0 && tg1 >= 0 && tg2 >= 0 && "a Metal grid of 2^32 threads or more along a dimension");
+    if (encoder->icb) {
+        struct ggml_metal_icb_block * b = encoder->icb;
+        GGML_ASSERT(encoder->n < b->capacity && "ICB mode: more commands than the ICB holds (SSDTEST_METAL_ICB_COMMANDS)");
+        GGML_ASSERT(encoder->pipeline != nil);
+        id<MTLIndirectComputeCommand> c = [b->icb indirectComputeCommandAtIndex:encoder->n++];
+        [c setComputePipelineState:encoder->pipeline];
+        for (uint32_t m = encoder->bound; m; m &= m - 1) {
+            const int idx = __builtin_ctz(m);
+            [c setKernelBuffer:encoder->bind_buf[idx] offset:encoder->bind_off[idx] atIndex:idx];
+        }
+        for (uint32_t m = encoder->tgmem_set; m; m &= m - 1) {
+            const int idx = __builtin_ctz(m);
+            [c setThreadgroupMemoryLength:encoder->tgmem[idx] atIndex:idx];
+        }
+        [c concurrentDispatchThreadgroups:MTLSizeMake(tg0, tg1, tg2) threadsPerThreadgroup:MTLSizeMake(tptg0, tptg1, tptg2)];
+        // a serial encoder's dispatches each wait for the one before; a concurrent one's after a memory barrier
+        if (encoder->barrier || !encoder->concurrent) {
+            [c setBarrier];
+        }
+        encoder->barrier = false;
+        return;
+    }
     [encoder->obj dispatchThreadgroups:MTLSizeMake(tg0, tg1, tg2) threadsPerThreadgroup:MTLSizeMake(tptg0, tptg1, tptg2)];
 }
 
 void ggml_metal_encoder_memory_barrier(ggml_metal_encoder_t encoder) {
+    if (encoder->icb) {
+        encoder->barrier = encoder->n > 0; // the first command has nothing of this encoder's before it
+        return;
+    }
     [encoder->obj memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
 void ggml_metal_encoder_end_encoding(ggml_metal_encoder_t encoder) {
+    if (encoder->icb) {
+        struct ggml_metal_icb_block * b = encoder->icb;
+        if (encoder->n > 0) {
+            id<MTLResource> * list = malloc(sizeof(id<MTLResource>) * (encoder->n_used + 1));
+            int k = 0;
+            for (int i = 0; i < encoder->used_cap; ++i) {
+                if (encoder->used[i]) { list[k++] = (id<MTLResource>) encoder->used[i]; }
+            }
+            if (k > 0) {
+                [encoder->obj useResources:list count:k usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+            }
+            free(list);
+            [encoder->obj useResource:b->args usage:MTLResourceUsageRead];
+            [encoder->obj executeCommandsInBuffer:b->icb withRange:NSMakeRange(0, encoder->n)];
+        }
+        b->used = encoder->n;
+    }
     [encoder->obj endEncoding];
 }
 

@@ -72,6 +72,9 @@ typedef void * ggml_metal_cmd_buf_t;
 
 typedef struct ggml_metal_encoder * ggml_metal_encoder_t;
 
+// ICB mode (SSDTEST_METAL_ICB=1): encoders record their dispatches in indirect command buffers (ggml-metal-device.m)
+int ggml_metal_icb_mode(void);
+
 ggml_metal_encoder_t ggml_metal_encoder_init(ggml_metal_cmd_buf_t cmd_buf_raw, bool concurrent);
 void ggml_metal_encoder_free(ggml_metal_encoder_t encoder);
 
