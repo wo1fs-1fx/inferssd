@@ -191,7 +191,14 @@ int main() {
         require(c.resize_band() == 128ull << 20);
         c.stats.capacity_bytes = 200ull << 30;
         require(c.resize_band() == 1ull << 30);
-        c.stats.capacity_bytes = 0;
+        // a decode token's regrow (quiet) is a step of half the band at least; after a prompt, any regrow
+        c.stats.capacity_bytes = 44804014080ull;
+        c.slot_cost_bytes = 2785280; // a slot of Qwen3.8 Flash Next's experts
+        require(!c.regrow_step(160, true) && c.regrow_step(161, true));
+        require(c.regrow_step(1, false) && !c.regrow_step(0, false) && !c.regrow_step(0, true));
+        c.device_spare = 0;
+        require(c.regrow_step(1, true));
+        c.stats.capacity_bytes = 0; c.slot_cost_bytes = 0;
     }
     {
         // A cache that keeps a stand-in for a device (device_spare: each layer's first slot, never enabled) gives back

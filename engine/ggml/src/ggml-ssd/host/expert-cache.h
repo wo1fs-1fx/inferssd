@@ -178,6 +178,12 @@ struct expert_cache {
         if (!device_spare) { return 0; }
         return std::clamp<uint64_t>(stats.capacity_bytes / 50, 128ull << 20, 1ull << 30);
     }
+    // Whether a decode token's regrow (quiet) of `slots` is a step: half the band at least where a device maps the slots,
+    // so that room growing a few megabytes at a time does not import a layer again for each few slots.
+    bool regrow_step(uint64_t slots, bool quiet) const {
+        if (!quiet || !device_spare || !slots) { return slots != 0; }
+        return multiply(slots, std::max<uint64_t>(slot_cost_bytes, stride)) >= resize_band() / 2;
+    }
     uint64_t cgroup_rejections = 0, system_rejections = 0;
     void count_rejection() {
         cgroup_rejections += last_room.cgroup_shortage != 0;
@@ -1302,6 +1308,7 @@ struct expert_cache {
             const uint64_t keep = add(metadata_bytes, resize_band());
             const uint64_t room = surplus > keep ? (surplus - keep) / slot_cost_bytes : 0;
             more = std::min<uint64_t>(more, room > owed + 1 ? room - owed - 1 : 0);
+            if (!regrow_step(more, quiet)) { return; }
         }
         enable_to(before + size_t(more));
         if (quiet && enabled_slots() == before) { return; }
