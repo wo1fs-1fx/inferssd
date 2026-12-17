@@ -3365,11 +3365,29 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         n_threads = threadpool->n_threads;
     }
 
-    // Kick all threads to start the new graph
-    ggml_graph_compute_kickoff(threadpool, n_threads);
+    // A graph of one thread on a pool of several (the GPU expert path's resolver splits, 50 a token) runs on the
+    // calling thread alone. The kickoff's broadcast wakes every sleeping worker, and each finds itself left out and
+    // sleeps again: about 50 us a graph on a pool of 31. The graph's count still moves on, with one thread, so the
+    // nodes see nth = 1 and a polling worker leaves itself out; a sleeping one is not woken and compares the count at
+    // the next kickoff, as after any graph it sat out. A paused pool stays paused. SSDTEST_CPU_SOLO=0 (a local test
+    // build) kicks the pool off as before.
+    static int solo = -1;
+    if (solo < 0) {
+        const char * v = getenv("SSDTEST_CPU_SOLO");
+        solo = v == NULL || atoi(v) > 0;
+    }
+    if (solo && n_threads == 1 && !disposable_threadpool) {
+        int n_graph = atomic_load_explicit(&threadpool->n_graph, memory_order_relaxed) >> GGML_THREADPOOL_N_THREADS_BITS;
+        n_graph = ((n_graph + 1) << GGML_THREADPOOL_N_THREADS_BITS) | 1;
+        atomic_store_explicit(&threadpool->n_graph, n_graph, memory_order_seq_cst);
+        ggml_graph_compute_thread(&threadpool->workers[0]);
+    } else {
+        // Kick all threads to start the new graph
+        ggml_graph_compute_kickoff(threadpool, n_threads);
 
-    // This is a work thread too
-    ggml_graph_compute_thread(&threadpool->workers[0]);
+        // This is a work thread too
+        ggml_graph_compute_thread(&threadpool->workers[0]);
+    }
 #endif
 
     // don't leave affinity set on the main thread

@@ -213,6 +213,75 @@ static void test_multi_graph(int n_threads, int n_rounds) {
 }
 
 
+// A graph of one thread on a pool runs on the calling thread without waking the pool (ggml_graph_compute): its
+// results equal the pool's, rounds of one thread and of the pool's threads alternate without a hang, and a paused pool
+// takes one-thread graphs without being resumed, then resumes for the pool's.
+static void test_solo(int n_threads, int n_rounds) {
+    struct ggml_init_params params = {
+        /* .mem_size   = */ 256*1024*1024,
+        /* .mem_buffer = */ NULL,
+        /* .no_alloc   = */ false,
+    };
+    struct ggml_context * ctx = ggml_init(params);
+    struct ggml_cgraph * gf = ggml_new_graph(ctx);
+    struct ggml_tensor * x = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 256);
+    struct ggml_tensor * out = x;
+    std::vector<struct ggml_tensor *> weights;
+    for (int i = 0; i < 4; i++) {
+        struct ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 256);
+        weights.push_back(a);
+        out = ggml_scale(ctx, ggml_mul_mat(ctx, a, out), 1.0f / 16.0f);
+    }
+    ggml_build_forward_expand(gf, out);
+    srand(7);
+    for (struct ggml_tensor * t : weights) {
+        float * d = (float *) t->data;
+        for (int64_t i = 0; i < ggml_nelements(t); i++) { d[i] = (float) (rand() % 2001 - 1000) / 1000.0f; }
+    }
+    float * xd = (float *) x->data;
+    for (int i = 0; i < 256; i++) { xd[i] = (float) (i % 17) / 17.0f; }
+
+    struct ggml_threadpool_params tpp = ggml_threadpool_params_default(n_threads);
+    struct ggml_threadpool * threadpool = ggml_threadpool_new(&tpp);
+    if (!threadpool) {
+        fprintf(stderr, "threadpool create failed : n_threads %d\n", n_threads);
+        exit(1);
+    }
+    auto run = [&](int nth) {
+        struct ggml_cplan cplan = ggml_graph_plan(gf, nth, threadpool);
+        std::vector<uint8_t> work_data(cplan.work_size);
+        cplan.work_data = work_data.data();
+        if (ggml_graph_compute(gf, &cplan) != GGML_STATUS_SUCCESS) {
+            fprintf(stderr, "test_solo: graph compute failed at %d threads\n", nth);
+            exit(1);
+        }
+        return std::vector<float>((float *) out->data, (float *) out->data + ggml_nelements(out));
+    };
+    const std::vector<float> want = run(n_threads);
+    for (int i = 0; i < n_rounds; i++) {
+        const int nth = (i % 3) == 0 ? n_threads : 1;
+        if (run(nth) != want) {
+            fprintf(stderr, "test_solo: round %d at %d threads differs from the pool's result\n", i, nth);
+            exit(1);
+        }
+    }
+    ggml_threadpool_pause(threadpool);
+    for (int i = 0; i < 50; i++) {
+        if (run(1) != want) {
+            fprintf(stderr, "test_solo: a one-thread round on a paused pool differs\n");
+            exit(1);
+        }
+    }
+    if (run(n_threads) != want) {
+        fprintf(stderr, "test_solo: the pool's round after a pause differs\n");
+        exit(1);
+    }
+    std::cerr << "test_solo: " << n_rounds << " rounds of 1 and " << n_threads << " threads equal the pool's result\n";
+
+    ggml_threadpool_free(threadpool);
+    ggml_free(ctx);
+}
+
 int main(int argc, char *argv[]) {
 
     int n_threads = std::max(1, std::min(4, (int) std::thread::hardware_concurrency()));
@@ -231,6 +300,8 @@ int main(int argc, char *argv[]) {
     test_active(n_threads,  n_rounds * 100);
 
     test_multi_graph(n_threads,  n_rounds * 10);
+
+    test_solo(n_threads, n_rounds * 30);
 
     return 0;
 }
