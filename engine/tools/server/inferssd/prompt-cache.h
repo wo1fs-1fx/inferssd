@@ -194,6 +194,78 @@ inline bool server_prompt_batch_ends_for_point(bool past_point, int64_t n_in_bat
     return past_point && n_ubatch > 0 && n_in_batch % n_ubatch == 0;
 }
 
+// How long one pass of a prompt may be, by how much of it the slot holds already (n_read, its cached part included).
+// InferSSD's launch strategy sets -b and -ub to the context, so a prompt was read in one pass. A pass's work buffers
+// grow with its tokens times every cell already read (a sparse-attention model's indexer scores and selection mask,
+// which Metal builds unfused) and the RAM expert cache gives them its room, while each pass streams the experts once
+// more (about 2.3 s on Qwen3.8 Flash Next). So a long prompt is read in pages that shrink as it grows: by default 16,384
+// tokens while fewer than 32,768 are read, 8,192 up to 98,304, 4,096 after. On an M3 Ultra a 64K-token prompt read in
+// one pass at 279 tok/s and left the cache nearly empty, in pages of 8,192 at 336 and of 16,384 at 345; a 200K one in
+// pages of 8,192 at 213 left 4.6 GB of the cache in use, in pages of 4,096 at 202 kept 29.5 GB. No page is longer than
+// the batch, and with no steps and no last page (off) a pass is the batch, as before.
+struct server_prompt_pages {
+    struct step {
+        int64_t until;  // this page while fewer than `until` tokens are read
+        int32_t page;
+    };
+    std::vector<step> steps;  // in order of `until`
+    int32_t last = 0;         // the page after the last step; 0: off
+
+    bool on() const { return last > 0; }
+    int32_t page(int64_t n_read, int32_t n_batch) const {
+        if (!on()) {
+            return n_batch;
+        }
+        for (const auto & s : steps) {
+            if (n_read < s.until) {
+                return std::min(s.page, n_batch);
+            }
+        }
+        return std::min(last, n_batch);
+    }
+};
+
+inline constexpr const char * SERVER_PROMPT_PAGES_DEFAULT = "16384@32768,8192@98304,4096";
+
+// A page rule as SERVER_PROMPT_PAGES_DEFAULT writes it: "N@M" for pages of N tokens while fewer than M are read, in
+// order of M, then the last page alone; "0", "off" or "" for none. Anything else leaves `out` off and returns false.
+inline bool server_prompt_pages_parse(const std::string & spec, server_prompt_pages & out) {
+    out = {};
+    if (spec.empty() || spec == "0" || spec == "off") {
+        return true;
+    }
+    auto number = [](const std::string & text, int64_t & value) {
+        if (text.empty() || text.size() > 10 || text.find_first_not_of("0123456789") != std::string::npos) {
+            return false;
+        }
+        value = std::stoll(text);
+        return value > 0 && value <= INT32_MAX;
+    };
+    server_prompt_pages rule;
+    size_t at = 0;
+    for (;;) {
+        const size_t comma = spec.find(',', at);
+        const std::string part = spec.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+        const size_t sign = part.find('@');
+        int64_t page = 0, until = 0;
+        if (comma == std::string::npos) {
+            if (sign != std::string::npos || !number(part, page)) {
+                return false;
+            }
+            rule.last = int32_t(page);
+            break;
+        }
+        if (sign == std::string::npos || !number(part.substr(0, sign), page) || !number(part.substr(sign + 1), until) ||
+            (!rule.steps.empty() && until <= rule.steps.back().until)) {
+            return false;
+        }
+        rule.steps.push_back({until, int32_t(page)});
+        at = comma + 1;
+    }
+    out = rule;
+    return true;
+}
+
 // The checkpoint that goes to make room by count for a new one after n_new tokens, when the slot keeps at most n_max
 // checkpoints that are not at one of the prompt's points: the oldest of those, while they are n_max, and none when the
 // new one is at a point. The checkpoints at points are as many as the points, and they serve the prompts that part

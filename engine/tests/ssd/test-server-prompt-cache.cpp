@@ -257,6 +257,46 @@ static void test_batches_end_with_the_ubatch_of_a_point() {
     require(batches == std::vector<int64_t>({ 1024, 1024, 512, 242 }), "each batch ends with the ubatch of its first point");
 }
 
+// A long prompt is read in pages that shrink as it grows. The default: 16,384 while fewer than 32,768 tokens are read,
+// 8,192 up to 98,304, 4,096 after, never more than the batch; off, a pass is the batch. A 200,040-token prompt reads in
+// 2 + 8 + 25 passes, and no pass's tokens times the cells it reads over reach 2^31 anywhere in a 262,144-token window
+// (Metal runs no grid of 2^32 threads along a dimension, and a selection mask's copy spans the tokens times the cells).
+static void test_prompt_pages() {
+    server_prompt_pages pages;
+    require(server_prompt_pages_parse(SERVER_PROMPT_PAGES_DEFAULT, pages) && pages.on() && pages.steps.size() == 2 &&
+                pages.last == 4096,
+            "the default page rule reads");
+    require(pages.page(0, 262144) == 16384 && pages.page(32767, 262144) == 16384 && pages.page(32768, 262144) == 8192 &&
+                pages.page(98303, 262144) == 8192 && pages.page(98304, 262144) == 4096 &&
+                pages.page(200000, 262144) == 4096,
+            "pages shrink as the prompt is read");
+    require(pages.page(0, 2048) == 2048 && pages.page(200000, 1024) == 1024, "a page is never longer than the batch");
+
+    int passes = 0;
+    for (int64_t read = 0; read < 200040; ++passes) {
+        read += std::min<int64_t>(pages.page(read, 262144), 200040 - read);
+    }
+    require(passes == 35, "a 200,040-token prompt reads in 35 pages");
+    for (int64_t read = 0; read < 262144;) {
+        const int64_t page = pages.page(read, 262144);
+        require(page * (read + page) < (int64_t(1) << 31), "no page's tokens times its cells reach 2^31");
+        read += page;
+    }
+
+    server_prompt_pages off;
+    require(server_prompt_pages_parse("0", off) && !off.on() && off.page(100000, 262144) == 262144 &&
+                server_prompt_pages_parse("off", off) && !off.on() && server_prompt_pages_parse("", off) && !off.on(),
+            "off reads a prompt in one pass up to the batch");
+    server_prompt_pages one;
+    require(server_prompt_pages_parse("8192", one) && one.on() && one.steps.empty() && one.page(0, 262144) == 8192,
+            "a single page for the whole prompt");
+    server_prompt_pages bad;
+    for (const char * spec : { "8192@", "@32768,4096", "16384@32768", "16384@32768,8192@16384,4096", "a,4096",
+                               "16384@32768,8192@98304,", "-4096", "99999999999" }) {
+        require(!server_prompt_pages_parse(spec, bad) && !bad.on(), "a malformed page rule is refused, and off");
+    }
+}
+
 static void test_prompt_points() {
     const server_prompt_points points = shared_at(11000, 12500, { 6000, 7000, 12400 });
     require(points.all() == std::vector<int64_t>({ 6000, 7000, 11000, 12400, 12500 }), "every point, sorted");
@@ -582,6 +622,7 @@ int main() {
     test_prompt_batches_stop_at_shared_prefix_and_end();
     test_prompt_batches_stop_at_kept_prefixes_only();
     test_prompt_points();
+    test_prompt_pages();
     test_batches_end_with_the_ubatch_of_a_point();
     test_checkpoints_at_points_are_kept_by_count();
     test_shared_prefix_serves_a_new_conversation();

@@ -994,6 +994,9 @@ private:
     std::vector<server_slot> slots;
 
     int slots_debug = 0;
+
+    // how long one pass of a prompt may be (server_prompt_pages), read at load
+    server_prompt_pages prompt_pages;
     int n_empty_consecutive = 0;
 
     // Opt-in bounded prefill sizing on Mac. The context's physical ubatch
@@ -1368,6 +1371,27 @@ private:
             };
 
             slot.reset();
+        }
+
+        {
+            // a long prompt is read in pages that shrink as it grows (server_prompt_pages); SSDTEST_PROMPT_PAGES gives
+            // another rule, or 0 for one pass up to the batch as before
+            const char * spec = getenv("SSDTEST_PROMPT_PAGES");
+            if (!server_prompt_pages_parse(spec ? spec : SERVER_PROMPT_PAGES_DEFAULT, prompt_pages)) {
+                SRV_WRN("SSDTEST_PROMPT_PAGES=%s is no page rule (like %s); a prompt is read in one pass\n", spec,
+                        SERVER_PROMPT_PAGES_DEFAULT);
+            }
+            if (prompt_pages.on()) {
+                std::string steps;
+                for (const auto & step : prompt_pages.steps) {
+                    char part[96];
+                    snprintf(part, sizeof(part), "%d while fewer than %lld are read, ", step.page, (long long) step.until);
+                    steps += part;
+                }
+                SRV_INF("prompt pages: %s%d after\n", steps.c_str(), prompt_pages.last);
+            } else {
+                SRV_INF("%s", "prompt pages: off, a prompt is read in one pass up to the batch\n");
+            }
         }
 
         {
@@ -3605,9 +3629,12 @@ private:
                         has_mtmd = true;
                     }
 
-                    // add prompt tokens for processing in the current batch
+                    // add prompt tokens for processing in the current batch: a long prompt a page at a time, the page
+                    // sized by how much of it is read already (server_prompt_pages)
+                    const int32_t n_page = prompt_pages.page(slot.prompt.n_tokens(), n_batch);
                     bool past_point = false;
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.n_tokens < n_batch) {
+                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.n_tokens < n_batch &&
+                           batch.n_tokens - n_tokens_prev < n_page) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
