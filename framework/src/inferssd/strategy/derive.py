@@ -851,7 +851,21 @@ def derive(
             "prefill: the launch's batch sizes; a pass reads none of the model's weights, which "
             "has no routed experts"
         )
-    if offered("host.budget_mib", platform) and runtime.memory_budget_bytes:
+    installed = characteristics["memory"]["total_bytes"]
+    if (
+        offered("host.budget_mib", platform)
+        and platform == "darwin"
+        and runtime.memory_budget_bytes
+        and runtime.memory_budget_bytes >= installed
+    ):
+        # The default policy's budget is the whole machine, which is no limit: the engine keeps its own default (the
+        # machine's memory, or half of it where the GPU maps the RAM cache in place and macOS can then neither
+        # compress nor page its pages), as a host.budget_mib of the whole machine would replace that default.
+        notes.append(
+            f"host.budget_mib: not set, the memory budget is the machine's whole memory ({installed} bytes); "
+            "the engine keeps its default"
+        )
+    elif offered("host.budget_mib", platform) and runtime.memory_budget_bytes:
         mib = runtime.memory_budget_bytes >> 20
         if mib:
             choices["host.budget_mib"] = (

@@ -519,6 +519,14 @@ def test_macos_measured_thread_counts_and_budget(models):
     assert threadpools(s.threads, "darwin") == s.threads
     without = derive(c, models["dsv"], runtime(range(10)), "darwin", model_drive_key=drive(c))
     assert "host.budget_mib" not in without.settings
+    # The default policy's budget, the whole machine, is no limit: the engine keeps its own default.
+    whole = c["memory"]["total_bytes"]
+    for budget in (whole, whole + (1 << 30)):
+        s = derive(c, models["dsv"], runtime(range(10), budget=budget), "darwin", model_drive_key=drive(c))
+        assert "host.budget_mib" not in s.settings
+        assert any(n.startswith("host.budget_mib: not set, the memory budget is the machine") for n in s.notes)
+    below = derive(c, models["dsv"], runtime(range(10), budget=whole - (1 << 30)), "darwin", model_drive_key=drive(c))
+    assert below.settings["host.budget_mib"].value_text == str((whole - (1 << 30)) >> 20)
 
 
 def test_macos_picks_the_measured_best_counts(models):
