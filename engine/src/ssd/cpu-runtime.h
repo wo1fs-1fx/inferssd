@@ -18,6 +18,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -1065,14 +1066,32 @@ inline void llama_ssd_metal_resolve_compute(ggml_tensor * dst, int ith, int nth,
     int preloading = 0;
     if (const ggml_tensor * hint = node.gated && node.metal ? dst->src[7] : nullptr;
             hint && runtime.device_preload_begin && runtime.device_preload_end) {
-        GGML_ASSERT(hint->type == GGML_TYPE_I32 && ggml_is_contiguous(hint) && ggml_nelements(hint) % ntokens == 0);
-        const auto * predicted = static_cast<const int32_t *>(hint->data);
+        GGML_ASSERT((hint->type == GGML_TYPE_I32 || hint->type == GGML_TYPE_F32) && ggml_is_contiguous(hint) &&
+            ggml_nelements(hint) % ntokens == 0);
         const int per_row = static_cast<int>(ggml_nelements(hint) / ntokens);
+        // the router's logits (F32): each row's nslots likeliest, the same order the gating function gives; else the
+        // ranked experts (I32) as the prefetch hint has them
+        const int width = hint->type == GGML_TYPE_F32 ? std::min(nslots, per_row) : per_row;
+        std::vector<int32_t> ranked(size_t(ntokens) * size_t(width));
+        if (hint->type == GGML_TYPE_F32) {
+            const auto * logits = static_cast<const float *>(hint->data);
+            std::vector<int32_t> order(static_cast<size_t>(per_row));
+            for (int r = 0; r < ntokens; ++r) {
+                const float * row = logits + size_t(r) * per_row;
+                std::iota(order.begin(), order.end(), 0);
+                std::partial_sort(order.begin(), order.begin() + width, order.end(),
+                    [row](int32_t a, int32_t b) { return row[a] > row[b] || (row[a] == row[b] && a < b); });
+                std::copy(order.begin(), order.begin() + width, ranked.begin() + size_t(r) * width);
+            }
+        } else {
+            const auto * predicted = static_cast<const int32_t *>(hint->data);
+            std::copy(predicted, predicted + ranked.size(), ranked.begin());
+        }
         int32_t merged[64];
         int n = 0;
-        for (int rank = 0; rank < per_row && n < 64; ++rank) {
+        for (int rank = 0; rank < width && n < 64; ++rank) {
             for (int r = 0; r < ntokens && n < 64; ++r) {
-                const int32_t expert = predicted[size_t(r) * per_row + rank];
+                const int32_t expert = ranked[size_t(r) * width + rank];
                 if (std::find(merged, merged + n, expert) == merged + n) { merged[n++] = expert; }
             }
         }

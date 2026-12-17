@@ -1676,6 +1676,15 @@ llama_expert_gating_func_type gating_op,
     ggml_tensor * x = next_norm ? build_norm(ffn_inp, next_norm, nullptr, LLM_NORM_RMS, il) : ffn_inp;
     ggml_tensor * logits = build_lora_mm(next_gate_inp, x);
     ggml_prec_set_acc(logits, GGML_PREC_F32);
+    // The GPU lookup's preload picks the next layer's likeliest experts on the CPU, at a stop: the router's logits are
+    // enough where no bias reorders them (each gating function below is increasing), so a decode step does one matrix
+    // product a layer for it, not a sort of every expert's probability
+    if (cpu_sink_decode && !cpu_sink_prefill && llama_ssd_metal_gate_preload_wanted() && !next_exp_probs_b &&
+            (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX || gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID ||
+             gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS)) {
+        cb(logits, "ffn_moe_prefetch_logits", il);
+        return logits;
+    }
     ggml_tensor * probs = nullptr;
     switch (gating_op) {
         case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX:       probs = ggml_soft_max(ctx0, logits); break;
@@ -2143,7 +2152,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     ggml_tensor * gargs[] = {
                         ggml_cont(ctx0, cur), ggml_cont(ctx0, selected_experts), ggml_cont(ctx0, weights),
                         metal->table, state->weights, state->cpu_part, metal->usage,
-                        hint ? ggml_cont(ctx0, hint) : nullptr,
+                        hint && !ggml_is_contiguous(hint) ? ggml_cont(ctx0, hint) : hint,
                     };
                     cb(gargs[0], "ffn_moe_cpu_sink_in", il);
                     cb(gargs[1], "ffn_moe_cpu_sink_ids", il);
