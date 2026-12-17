@@ -268,6 +268,16 @@ struct prefill_fit_result {
     double gpu_lane_us, gpu_overhead_us;
     ssd_prefill_overhead_fit overhead;
 };
+// Which grouped-prefill passes teach the prompt lines (the sink's calibrate_prefill). A one-token pass ran the vector
+// engine and is priced as decode. A pass of fewer than min_tokens doesn't teach them either: a chat turn's new words or a
+// reply's verified rows give each expert a route or two, so the lane's fixed costs make up its samples, and a line
+// fitted on them can price the lane at tens of us a route. A prompt's experts have hundreds of routes each, so such a
+// line keeps a whole long prompt on the CPU, and with no lane work left in it nothing corrects the line (Qwen3.8 Flash
+// Next on an M3 Ultra: a 24K-token read after six short chat turns at 170-197 tok/s, the lane's line at 66-72 us a
+// route; 360-420 tok/s otherwise). min_tokens 0 or 1: every pass above the vector engine's, as before.
+inline bool prefill_pass_teaches(int ntokens, int vector_tokens, int min_tokens) {
+    return ntokens > vector_tokens && ntokens >= min_tokens;
+}
 inline prefill_fit_result observe_prefill_lines(prefill_learning & learning, cost_lines & cost,
         const cost_lines & prior, const prefill_feedback & f) {
     const double upload_us = f.upload_us + f.ssd_upload_us;

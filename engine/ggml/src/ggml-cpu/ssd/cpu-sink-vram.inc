@@ -712,6 +712,15 @@ struct sink_vram {
         char error[512] = {};
         check(prefill_api->seed_wait(context, int32_t(request), error, sizeof(error)), error);
     }
+    // The fewest tokens a grouped-prefill pass needs to teach the prompt lines: SSDTEST_PREFILL_FIT_MIN, 128 by default
+    // (0: every pass above the vector engine's, as before).
+    static int prefill_fit_min_tokens() {
+        static const int tokens = [] {
+            const char * value = std::getenv("SSDTEST_PREFILL_FIT_MIN");
+            return value && *value ? std::max(0, std::atoi(value)) : 128;
+        }();
+        return tokens;
+    }
     // The CPU consumer's time for one expert of the current grouped-prefill layer.
     void observe_prefill_cpu(int routes, double us) {
         if (prefill_plan.valid && routes > 0) { learning.cpu_fit.add(double(routes), us); }
@@ -733,8 +742,11 @@ struct sink_vram {
         if (!prefill_batched || !prefill_plan.valid) { return; }
         const prefill_plan_state plan = prefill_plan;
         prefill_plan.valid = false;
-        // the batched lanes' lines: a one-token pass ran the vector engine and is priced as decode
-        if (plan.ntokens <= prefill_lane.vector_tokens) { return; }
+        // the batched lanes' lines: a one-token pass ran the vector engine and is priced as decode, and a pass too small
+        // to say what a prompt costs leaves them as they are (ssd::place::prefill_pass_teaches)
+        if (!ssd::place::prefill_pass_teaches(plan.ntokens, prefill_lane.vector_tokens, prefill_fit_min_tokens())) {
+            return;
+        }
         ssd::place::prefill_feedback measured = {};
         measured.gpu = { prefill_stats.gpu_fit_experts, prefill_stats.gpu_fit_routes,
             prefill_stats.gpu_fit_routes_sq, prefill_stats.gpu_fit_us, prefill_stats.gpu_fit_route_us };
