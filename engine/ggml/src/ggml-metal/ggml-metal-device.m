@@ -476,11 +476,12 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
 // cannot take setBytes: each set_bytes goes into an argument buffer beside the ICB, bound at its offset. An ICB, with
 // its argument buffer, is taken from a pool when the encoder starts and goes back, its commands reset, when the command
 // buffer it ran in completes. The buffers the commands use are declared resident (useResources) where the ICB runs.
+// SSDTEST_METAL_ICB=2 (for measuring) makes the pipelines for ICBs but encodes directly.
 int ggml_metal_icb_mode(void) {
     static int mode = -1;
     if (mode < 0) {
         const char * v = getenv("SSDTEST_METAL_ICB");
-        mode = v && atoi(v) > 0 ? 1 : 0;
+        mode = v ? MAX(0, MIN(2, atoi(v))) : 0;
     }
     return mode;
 }
@@ -610,7 +611,7 @@ ggml_metal_encoder_t ggml_metal_encoder_init(ggml_metal_cmd_buf_t cmd_buf_raw, b
 
     [res->obj retain];
 
-    if (ggml_metal_icb_mode()) {
+    if (ggml_metal_icb_mode() == 1) {
         struct ggml_metal_icb_block * b = ggml_metal_icb_take(cmd_buf.device);
         res->icb = b;
         res->concurrent = concurrent;
