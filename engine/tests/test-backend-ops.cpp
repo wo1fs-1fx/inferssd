@@ -8066,6 +8066,56 @@ static const ggml_type other_types[] = {
 #endif
 
 // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
+// Flash attention with a mask like a sparse-attention model's selection (Qwen3.8 Flash Next's: pools of 4 cells, the
+// picked pools a row keeps, plus the last 8 cells), with the bound the graph gives (ggml_flash_attn_ext_set_n_kv_max),
+// so a backend may read only the kept cells. same: the share of a row's picks the row before picked too (0: each row
+// picks anew). Some rows keep nothing (their result is 0).
+struct test_flash_attn_ext_qsa : public test_flash_attn_ext {
+    int64_t n_pick;
+    double  same;
+    test_flash_attn_ext_qsa(int64_t hs, int64_t nh, int64_t nr2, int64_t kv, int64_t nb, int64_t n_pick, double same)
+        : test_flash_attn_ext(hs, hs, nh, {nr2, 1}, kv, nb), n_pick(n_pick), same(same) {}
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",n_pick=" + std::to_string(n_pick) + ",same=" + std::to_string(same);
+    }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = test_flash_attn_ext::build_graph(ctx);
+        ggml_flash_attn_ext_set_n_kv_max(out, (int32_t) (4*n_pick + 8));
+        return out;
+    }
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "m") != 0) {
+                init_tensor_uniform(t);
+                continue;
+            }
+            const int64_t n_kv = t->ne[0], n_rows = t->ne[1], n_pool = n_kv / 4, np = std::min<int64_t>(n_pick, n_pool);
+            std::vector<ggml_fp16_t> row(n_kv);
+            std::vector<int64_t> picks(np);
+            std::mt19937 gen(1234);
+            std::uniform_int_distribution<int64_t> pool(0, n_pool - 1);
+            std::uniform_real_distribution<double> coin(0.0, 1.0);
+            for (int64_t i = 0; i < np; ++i) { picks[i] = pool(gen); }
+            const ggml_fp16_t ninf = ggml_fp32_to_fp16(-INFINITY);
+            for (int64_t r = 0; r < n_rows; ++r) {
+                if (r > 0) {
+                    for (int64_t i = 0; i < np; ++i) { if (coin(gen) >= same) { picks[i] = pool(gen); } }
+                }
+                std::fill(row.begin(), row.end(), ninf);
+                if (r % 7 != 3) {  // every seventh row keeps nothing
+                    for (int64_t i = 0; i < np; ++i) {
+                        for (int64_t c = 4*picks[i]; c < 4*picks[i] + 4 && c < n_kv; ++c) {
+                            row[c] = ggml_fp32_to_fp16((float) (c % 5) * 0.25f - 0.5f);  // kept cells carry a value
+                        }
+                    }
+                    for (int64_t c = std::max<int64_t>(0, n_kv - 8); c < n_kv; ++c) { row[c] = ggml_fp32_to_fp16(0.0f); }
+                }
+                ggml_backend_tensor_set(t, row.data(), r*t->nb[1], n_kv*sizeof(ggml_fp16_t));
+            }
+        }
+    }
+};
+
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
     std::default_random_engine rng(0);
@@ -9414,6 +9464,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_top_k_mask(type, 512, 8, 16, 32, 7, true, 5, 1, 4, false, true));
     }
 
+    // sparse attention (a mask that keeps at most n_kv_max cells a row): Flash Next's heads (256, 2 K/V heads of 12),
+    // 128-wide heads, no grouping, written tokens (1, 3: the cells split among workgroups) and prompts
+    for (int64_t nb : {1, 3, 32, 33, 100}) {
+        for (double same : {0.0, 0.9}) {
+            test_cases.emplace_back(new test_flash_attn_ext_qsa(256, 2, 12, 2048, nb, 64, same));
+        }
+        test_cases.emplace_back(new test_flash_attn_ext_qsa(128, 4, 1, 1536, nb, 40, 0.5));
+        test_cases.emplace_back(new test_flash_attn_ext_qsa(128, 1, 8, 4096, nb, 200, 0.0));
+    }
+
     // lightning indexer, including the few heads of the QSA indexer
     for (int bs : { 1, 512 }) {
         for (int nh : { 4, 32, 64 }) {
@@ -9953,6 +10013,28 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 512, 1));  // 4h PP-512
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 1024, 1)); // 4h PP-1024
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 64, 1, 1, false, true)); // KDA PP-64
+
+    // Qwen3.8 Flash Next's sparse-attention selection as Metal runs it unfused, step by step (qwen4exp's build_qsa_sel),
+    // and its attention over the selected cells, for an 8,192-token prompt page and a written token, at 64K, 128K and
+    // 200K cells (pools of 4: n_pool = cells / 4; 4 indexer heads of 128; 512 pools picked a token). Timing only.
+    if (getenv("SSDTEST_QSA_PERF")) {
+        test_cases.clear();  // only these
+        for (int64_t n_kv : {65536, 131072, 200704}) {
+            const int64_t n_pool = n_kv / 4;
+            for (int64_t nt : {8192, 1}) {
+                test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, n_pool, 4*nt, 128, {1, 1}, {1, 1}));
+                test_cases.emplace_back(new test_unary(GGML_UNARY_OP_RELU, GGML_TYPE_F32, {n_pool, 4*nt, 1, 1}));
+                test_cases.emplace_back(new test_scale(GGML_TYPE_F32, {n_pool, 4*nt, 1, 1}, 0.0884f));
+                test_cases.emplace_back(new test_bin_bcast(ggml_add, GGML_TYPE_F32, {n_pool, nt, 1, 1}, {1, 1, 1, 1}));
+                test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {n_pool, nt, 1, 1}, 512));
+                test_cases.emplace_back(new test_fill(-INFINITY, GGML_TYPE_F16, {n_kv + 2056, nt, 1, 1}));
+                test_cases.emplace_back(new test_cpy(GGML_TYPE_F16, GGML_TYPE_F16, {n_kv, nt, 1, 1}));
+                for (double same : {0.0, 0.9}) {
+                    test_cases.emplace_back(new test_flash_attn_ext_qsa(256, 2, 12, n_kv, nt, 512, same));
+                }
+            }
+        }
+    }
 
     return test_cases;
 }

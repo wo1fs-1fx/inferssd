@@ -102,6 +102,7 @@
 #define FC_UPSCALE                     1500
 #define FC_GATED_DELTA_NET             1600
 #define FC_MUL_MV_MMA                  2300
+#define FC_FLASH_ATTN_EXT_SPARSE       2400
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8
@@ -436,6 +437,43 @@ typedef struct {
 typedef struct {
     int32_t  nrows;
 } ggml_metal_kargs_flash_attn_ext_vec_reduce;
+
+// sparse flash attention (ggml_flash_attn_ext_set_n_kv_max): the cells each query row keeps, then attention over them
+typedef struct {
+    int32_t  ne01;     // query rows
+    int32_t  n;        // cells looked at: min(K's cells, the mask row's)
+    int32_t  ne32;
+    int32_t  ne33;
+    uint64_t nb31;
+    uint64_t nb32;
+    uint64_t nb33;
+    int32_t  n_kv_max; // a row's list holds a count, then at most this many cells
+} ggml_metal_kargs_flash_attn_ext_sparse_idx;
+
+typedef struct {
+    int32_t  ne01;
+    int32_t  ne02;
+    int32_t  ne03;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  ne_12_2;
+    int32_t  ne_12_3;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+    uint64_t nb21;
+    uint64_t nb22;
+    uint64_t nb23;
+    int32_t  ne33;
+    uint64_t nb31;
+    uint64_t nb33;
+    int32_t  ne1;
+    int32_t  ne2;
+    int32_t  ne3;
+    float    scale;
+    int32_t  n_kv_max;
+} ggml_metal_kargs_flash_attn_ext_sparse;
 
 typedef struct {
     int32_t  ne00;

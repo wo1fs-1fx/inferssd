@@ -7498,6 +7498,401 @@ kernel void kernel_flash_attn_ext_vec_reduce(
 #undef DV
 }
 
+// Sparse flash attention, for an attention whose mask keeps at most n_kv_max cells a query row
+// (ggml_flash_attn_ext_set_n_kv_max): kernel_flash_attn_ext_sparse_idx lists the cells each row keeps, and
+// kernel_flash_attn_ext_sparse reads only those, instead of every cell behind the mask.
+
+// one threadgroup a mask row: the cells whose mask value is above -MAXHALF (as kernel_flash_attn_ext_blk counts a
+// block masked), in order. a row of idx holds the count (at most n_kv_max), then the cells
+kernel void kernel_flash_attn_ext_sparse_idx(
+        constant ggml_metal_kargs_flash_attn_ext_sparse_idx & args,
+        device const char * mask,
+        device       int  * idx,
+        threadgroup  int  * shmem [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort3 ntg  [[threads_per_threadgroup]]) {
+    const int32_t i1 = tgpig[0];
+    const int32_t i2 = tgpig[1];
+    const int32_t i3 = tgpig[2];
+
+    device const half * row = (device const half *) (mask + i1*args.nb31 + i2*args.nb32 + i3*args.nb33);
+    device       int  * out = idx + ((int64_t) (i3*args.ne32 + i2)*args.ne01 + i1)*(args.n_kv_max + 1);
+
+    const int32_t nth = ntg[0];
+    const short   nsg = nth/N_SIMDWIDTH;
+
+    int32_t base = 0;
+
+    for (int32_t t0 = 0; t0 < args.n; t0 += 8*nth) {
+        const int32_t c0 = t0 + 8*tiitg;
+
+        uint bits = 0;
+        FOR_UNROLL (short j = 0; j < 8; ++j) {
+            const int32_t c = c0 + j;
+            if (c < args.n && row[c] > -MAXHALF) {
+                bits |= 1u << j;
+            }
+        }
+
+        const int32_t cnt = popcount(bits);
+        const int32_t pre = simd_prefix_exclusive_sum(cnt);
+
+        if (tiisg == N_SIMDWIDTH - 1) {
+            shmem[sgitg] = pre + cnt;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        int32_t before = 0;
+        int32_t total  = 0;
+        for (short s = 0; s < nsg; ++s) {
+            const int32_t n = shmem[s];
+            before += s < sgitg ? n : 0;
+            total  += n;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        int32_t o = base + before + pre;
+        FOR_UNROLL (short j = 0; j < 8; ++j) {
+            if (bits & (1u << j)) {
+                if (o < args.n_kv_max) {
+                    out[1 + o] = c0 + j;
+                }
+                ++o;
+            }
+        }
+
+        base += total;
+    }
+
+    if (tiitg == 0) {
+        out[0] = min(base, args.n_kv_max);
+    }
+}
+
+// the same list for a few rows (a written token), in two passes over chunks of 8*nth cells, so many threadgroups share
+// a row: _cnt counts each chunk's kept cells, _put writes them after the earlier chunks' (in order, as _idx does).
+// cnt holds n_chunks counts a row
+kernel void kernel_flash_attn_ext_sparse_cnt(
+        constant ggml_metal_kargs_flash_attn_ext_sparse_idx & args,
+        device const char * mask,
+        device       int  * cnt,
+        threadgroup  int  * shmem [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        uint3   ntgs [[threadgroups_per_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort3 ntg  [[threads_per_threadgroup]]) {
+    const int32_t ich = tgpig[0];
+    const int32_t i1  = tgpig[1];
+    const int32_t i2  = tgpig[2]%args.ne32;
+    const int32_t i3  = tgpig[2]/args.ne32;
+
+    const int32_t nth = ntg[0];
+    const short   nsg = nth/N_SIMDWIDTH;
+
+    device const half * row = (device const half *) (mask + i1*args.nb31 + i2*args.nb32 + i3*args.nb33);
+
+    const int32_t c0 = ich*8*nth + 8*tiitg;
+
+    int32_t n = 0;
+    FOR_UNROLL (short j = 0; j < 8; ++j) {
+        const int32_t c = c0 + j;
+        n += (c < args.n && row[c] > -MAXHALF) ? 1 : 0;
+    }
+
+    n = simd_sum(n);
+    if (tiisg == 0) {
+        shmem[sgitg] = n;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tiitg == 0) {
+        int32_t total = 0;
+        for (short s = 0; s < nsg; ++s) {
+            total += shmem[s];
+        }
+        cnt[((int64_t) (i3*args.ne32 + i2)*args.ne01 + i1)*ntgs[0] + ich] = total;
+    }
+}
+
+kernel void kernel_flash_attn_ext_sparse_put(
+        constant ggml_metal_kargs_flash_attn_ext_sparse_idx & args,
+        device const char * mask,
+        device const int  * cnt,
+        device       int  * idx,
+        threadgroup  int  * shmem [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        uint3   ntgs [[threadgroups_per_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort3 ntg  [[threads_per_threadgroup]]) {
+    const int32_t ich = tgpig[0];
+    const int32_t nch = ntgs[0];
+    const int32_t i1  = tgpig[1];
+    const int32_t i2  = tgpig[2]%args.ne32;
+    const int32_t i3  = tgpig[2]/args.ne32;
+
+    const int32_t nth = ntg[0];
+    const short   nsg = nth/N_SIMDWIDTH;
+
+    const int64_t r = (int64_t) (i3*args.ne32 + i2)*args.ne01 + i1;
+
+    device const half * row = (device const half *) (mask + i1*args.nb31 + i2*args.nb32 + i3*args.nb33);
+    device const int  * rc  = cnt + r*nch;
+    device       int  * out = idx + r*(args.n_kv_max + 1);
+
+    // the cells of the earlier chunks
+    int32_t before_chunks = 0;
+    for (int32_t i = tiitg; i < ich; i += nth) {
+        before_chunks += rc[i];
+    }
+    before_chunks = simd_sum(before_chunks);
+
+    // this chunk's cells, as kernel_flash_attn_ext_sparse_idx's tile
+    const int32_t c0 = ich*8*nth + 8*tiitg;
+
+    uint bits = 0;
+    FOR_UNROLL (short j = 0; j < 8; ++j) {
+        const int32_t c = c0 + j;
+        if (c < args.n && row[c] > -MAXHALF) {
+            bits |= 1u << j;
+        }
+    }
+
+    const int32_t n   = popcount(bits);
+    const int32_t pre = simd_prefix_exclusive_sum(n);
+
+    if (tiisg == N_SIMDWIDTH - 1) {
+        shmem[sgitg] = pre + n;
+    }
+    if (tiisg == 0) {
+        shmem[N_SIMDWIDTH + sgitg] = before_chunks;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int32_t before = 0;
+    int32_t total  = 0;
+    int32_t base   = 0;
+    for (short s = 0; s < nsg; ++s) {
+        const int32_t m = shmem[s];
+        before += s < sgitg ? m : 0;
+        total  += m;
+        base   += shmem[N_SIMDWIDTH + s];
+    }
+
+    int32_t o = base + before + pre;
+    FOR_UNROLL (short j = 0; j < 8; ++j) {
+        if (bits & (1u << j)) {
+            if (o < args.n_kv_max) {
+                out[1 + o] = c0 + j;
+            }
+            ++o;
+        }
+    }
+
+    if (ich == nch - 1 && tiitg == 0) {
+        out[0] = min(base + total, args.n_kv_max);
+    }
+}
+
+constant int32_t FC_flash_attn_ext_sparse_nwg [[function_constant(FC_FLASH_ATTN_EXT_SPARSE + 0)]];
+constant int32_t FC_flash_attn_ext_sparse_nh  [[function_constant(FC_FLASH_ATTN_EXT_SPARSE + 1)]];
+
+// one threadgroup a query row and K/V head (and workgroup): its simdgroups go through the row's cells together, each
+// with NH of the query heads that share the K/V head (heads NSG apart). a lane holds DK/32 dims of a head, so a score
+// is one simd_sum. NWG == 1 writes the result; NWG > 1 splits the cells among NWG workgroups, each writing its part
+// in the layout of kernel_flash_attn_ext_vec_reduce, which then combines them
+template<short DK, short DV>
+kernel void kernel_flash_attn_ext_sparse(
+        constant ggml_metal_kargs_flash_attn_ext_sparse & args,
+        device const char * q,
+        device const char * k,
+        device const char * v,
+        device const char * mask,
+        device const int  * idx,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort3 ntg  [[threads_per_threadgroup]]) {
+    constexpr short NW  = N_SIMDWIDTH;
+    constexpr short NHM = 4;      // most heads a simdgroup holds
+    constexpr short B   = 4;      // cells a step
+    constexpr short DK4 = DK/NW/4; // float4s of a head a lane holds
+    constexpr short DV4 = DV/NW/4;
+
+    static_assert(DK % (4*NW) == 0 && DV % (4*NW) == 0, "");
+
+    const short NWG = FC_flash_attn_ext_sparse_nwg;
+    const short NH  = FC_flash_attn_ext_sparse_nh;
+    const short NSG = ntg[1];
+
+    const int32_t iq1  = tgpig[0];
+    const int32_t ikv2 = tgpig[1];
+    const int32_t iq3  = tgpig[2]/NWG;
+    const int32_t iwg  = tgpig[2]%NWG;
+
+    const int32_t G    = args.ne02/args.ne_12_2;
+    const int32_t ikv3 = iq3/(args.ne03/args.ne_12_3);
+
+    device const int * row = idx + ((int64_t) (iq3%args.ne33)*args.ne01 + iq1)*(args.n_kv_max + 1);
+
+    const int32_t n_cells = row[0];
+    device const int * cells = row + 1;
+
+    const int32_t per     = (n_cells + NWG - 1)/NWG;
+    const int32_t c_begin = min(n_cells, iwg*per);
+    const int32_t c_end   = min(n_cells, c_begin + per);
+
+    device const half * mrow = (device const half *) (mask + iq1*args.nb31 + (iq3%args.ne33)*args.nb33);
+
+    device const char * kb = k + ikv2*args.nb12 + ikv3*args.nb13;
+    device const char * vb = v + ikv2*args.nb22 + ikv3*args.nb23;
+
+    float4 qr[NHM][DK4];
+    float4 o [NHM][DV4];
+    float  M [NHM];
+    float  S [NHM];
+
+    FOR_UNROLL (short p = 0; p < NHM; ++p) {
+        const int32_t j = sgitg + NSG*p;
+
+        FOR_UNROLL (short i = 0; i < DK4; ++i) {
+            qr[p][i] = 0.0f;
+        }
+        if (p < NH && j < G) {
+            device const float4 * q4 = (device const float4 *) (q + iq1*args.nb01 + (ikv2*G + j)*args.nb02 + iq3*args.nb03) + tiisg*DK4;
+            FOR_UNROLL (short i = 0; i < DK4; ++i) {
+                qr[p][i] = q4[i]*args.scale;
+            }
+        }
+        FOR_UNROLL (short i = 0; i < DV4; ++i) {
+            o[p][i] = 0.0f;
+        }
+        M[p] = -FLT_MAX/2;
+        S[p] = 0.0f;
+    }
+
+    for (int32_t c0 = c_begin; c0 < c_end; c0 += B) {
+        int32_t ic[B];
+        float   mv[B];
+
+        FOR_UNROLL (short b = 0; b < B; ++b) {
+            const bool ok = c0 + b < c_end;
+            ic[b] = cells[ok ? c0 + b : c_begin];
+            mv[b] = ok ? (float) mrow[ic[b]] : -INFINITY;
+        }
+
+        // the scores of the B cells for each head
+        float s[NHM][B];
+
+        FOR_UNROLL (short b = 0; b < B; ++b) {
+            device const half4 * k4 = (device const half4 *) (kb + (int64_t) ic[b]*args.nb11) + tiisg*DK4;
+
+            float4 kr[DK4];
+            FOR_UNROLL (short i = 0; i < DK4; ++i) {
+                kr[i] = (float4) k4[i];
+            }
+
+            FOR_UNROLL (short p = 0; p < NHM; ++p) {
+                if (p < NH) {
+                    float acc = 0.0f;
+                    FOR_UNROLL (short i = 0; i < DK4; ++i) {
+                        acc += dot(qr[p][i], kr[i]);
+                    }
+                    s[p][b] = simd_sum(acc) + mv[b];
+                }
+            }
+        }
+
+        // online softmax
+        float w[NHM][B];
+
+        FOR_UNROLL (short p = 0; p < NHM; ++p) {
+            if (p < NH) {
+                float m = M[p];
+                FOR_UNROLL (short b = 0; b < B; ++b) {
+                    m = max(m, s[p][b]);
+                }
+
+                const float a = exp(M[p] - m);
+
+                float sum = 0.0f;
+                FOR_UNROLL (short b = 0; b < B; ++b) {
+                    w[p][b] = exp(s[p][b] - m);
+                    sum += w[p][b];
+                }
+
+                S[p] = S[p]*a + sum;
+                M[p] = m;
+
+                FOR_UNROLL (short i = 0; i < DV4; ++i) {
+                    o[p][i] *= a;
+                }
+            }
+        }
+
+        // O += W*V
+        FOR_UNROLL (short b = 0; b < B; ++b) {
+            device const half4 * v4 = (device const half4 *) (vb + (int64_t) ic[b]*args.nb21) + tiisg*DV4;
+
+            FOR_UNROLL (short i = 0; i < DV4; ++i) {
+                const float4 vv = (float4) v4[i];
+
+                FOR_UNROLL (short p = 0; p < NHM; ++p) {
+                    if (p < NH) {
+                        o[p][i] += w[p][b]*vv;
+                    }
+                }
+            }
+        }
+    }
+
+    FOR_UNROLL (short p = 0; p < NHM; ++p) {
+        const int32_t j = sgitg + NSG*p;
+
+        if (p < NH && j < G) {
+            const int64_t rid = (int64_t) iq3*args.ne2*args.ne1 + (int64_t) iq1*args.ne1 + (ikv2*G + j);
+
+            if (NWG == 1) {
+                const float inv = S[p] == 0.0f ? 0.0f : 1.0f/S[p];
+
+                device float4 * d4 = (device float4 *) dst + rid*(DV/4) + tiisg*DV4;
+                FOR_UNROLL (short i = 0; i < DV4; ++i) {
+                    d4[i] = o[p][i]*inv;
+                }
+            } else {
+                const int64_t nrows = (int64_t) args.ne1*args.ne2*args.ne3;
+
+                device float4 * h4 = (device float4 *) dst;
+                FOR_UNROLL (short i = 0; i < DV4; ++i) {
+                    h4[rid*(DV/4)*NWG + NWG*(tiisg*DV4 + i) + iwg] = o[p][i];
+                }
+
+                if (tiisg == 0) {
+                    device float * h1 = (device float *) dst + nrows*DV*NWG;
+                    h1[rid*(2*NWG) + 2*iwg + 0] = S[p];
+                    h1[rid*(2*NWG) + 2*iwg + 1] = M[p];
+                }
+            }
+        }
+    }
+}
+
+typedef decltype(kernel_flash_attn_ext_sparse<256, 256>) flash_attn_ext_sparse_t;
+
+template [[host_name("kernel_flash_attn_ext_sparse_f16_dk128_dv128")]] kernel flash_attn_ext_sparse_t kernel_flash_attn_ext_sparse<128, 128>;
+template [[host_name("kernel_flash_attn_ext_sparse_f16_dk256_dv256")]] kernel flash_attn_ext_sparse_t kernel_flash_attn_ext_sparse<256, 256>;
+
 template<typename T0, typename T1>
 kernel void kernel_cpy_t_t(
         constant ggml_metal_kargs_cpy & args,

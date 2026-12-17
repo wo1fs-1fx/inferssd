@@ -11,6 +11,8 @@
 
 #include <cassert>
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <cmath>
 
@@ -2830,6 +2832,239 @@ size_t ggml_metal_op_flash_attn_ext_extra_tmp(const ggml_tensor * op) {
     return res;
 }
 
+// Sparse flash attention: when the graph says a mask row keeps at most n_kv_max cells (ggml_flash_attn_ext_set_n_kv_max)
+// and that is well under the cells there are, the cells each row keeps are listed and the attention reads only those
+// (kernel_flash_attn_ext_sparse_idx, kernel_flash_attn_ext_sparse). SSDTEST_METAL_FA_DENSE=1 keeps the dense kernels.
+// up to this many query rows, the cells are listed by chunks of FA_SPARSE_CHUNK, many threadgroups a row
+static constexpr int64_t FA_SPARSE_FEW_ROWS = 32;
+static constexpr int32_t FA_SPARSE_CHUNK_NTH = 256;
+static constexpr int64_t FA_SPARSE_CHUNK = 8*FA_SPARSE_CHUNK_NTH;
+
+static int32_t ggml_metal_op_flash_attn_ext_n_kv_max(const ggml_tensor * op) {
+    return ((const int32_t *) op->op_params)[4];
+}
+
+static bool ggml_metal_fa_sparse_off() {
+    static const bool off = [] {
+        const char * e = getenv("SSDTEST_METAL_FA_DENSE");
+        return e != nullptr && *e != '\0' && strcmp(e, "0") != 0;
+    }();
+    return off;
+}
+
+static bool ggml_metal_op_flash_attn_ext_use_sparse(const ggml_tensor * op) {
+    const ggml_tensor * q = op->src[0];
+    const ggml_tensor * k = op->src[1];
+    const ggml_tensor * v = op->src[2];
+    const ggml_tensor * m = op->src[3];
+
+    const int32_t n_kv_max = ggml_metal_op_flash_attn_ext_n_kv_max(op);
+    if (n_kv_max <= 0 || m == nullptr || op->src[4] != nullptr || ggml_metal_fa_sparse_off()) {
+        return false;
+    }
+
+    float max_bias;
+    float logit_softcap;
+    memcpy(&max_bias,      ((const int32_t *) op->op_params) + 1, sizeof(max_bias));
+    memcpy(&logit_softcap, ((const int32_t *) op->op_params) + 2, sizeof(logit_softcap));
+    if (max_bias != 0.0f || logit_softcap != 0.0f) {
+        return false;
+    }
+
+    if (k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 || q->type != GGML_TYPE_F32 || m->type != GGML_TYPE_F16) {
+        return false;
+    }
+    if (q->ne[0] != k->ne[0] || q->ne[0] != v->ne[0] || (q->ne[0] != 128 && q->ne[0] != 256)) {
+        return false;
+    }
+    // one list of cells a row for every head
+    if (m->ne[2] != 1 || q->ne[2] % k->ne[2] != 0 || q->ne[2]/k->ne[2] > 32 || q->ne[3] % k->ne[3] != 0) {
+        return false;
+    }
+    // the kernel reads q as float4 and K/V as half4
+    if (q->nb[0] != 4 || q->nb[1] % 16 || q->nb[2] % 16 || q->nb[3] % 16 || ((uintptr_t) q->data) % 16 ||
+        k->nb[0] != 2 || k->nb[1] % 8  || k->nb[2] % 8  || k->nb[3] % 8  || ((uintptr_t) k->data) % 8  ||
+        v->nb[0] != 2 || v->nb[1] % 8  || v->nb[2] % 8  || v->nb[3] % 8  || ((uintptr_t) v->data) % 8) {
+        return false;
+    }
+
+    return k->ne[1] >= 2*(int64_t) n_kv_max;
+}
+
+size_t ggml_metal_op_flash_attn_ext_extra_sparse(const ggml_tensor * op) {
+    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+
+    const int32_t n_kv_max = ggml_metal_op_flash_attn_ext_n_kv_max(op);
+    const ggml_tensor * m = op->src[3];
+    if (n_kv_max <= 0 || m == nullptr || ggml_metal_fa_sparse_off()) {
+        return 0;
+    }
+
+    const int64_t rows = op->src[0]->ne[1]*m->ne[2]*m->ne[3];
+
+    // a row of cells for each query row of each mask head and stream: the count, then the cells
+    size_t res = GGML_PAD(sizeof(int32_t)*(size_t) (n_kv_max + 1)*rows, 32);
+
+    // a few rows are listed in chunks: a count a chunk
+    if (op->src[0]->ne[1] <= FA_SPARSE_FEW_ROWS) {
+        const int64_t n = std::min(op->src[1]->ne[1], m->ne[0]);
+        res += GGML_PAD(sizeof(int32_t)*(size_t) rows*((n + FA_SPARSE_CHUNK - 1)/FA_SPARSE_CHUNK), 32);
+    }
+
+    return res;
+}
+
+static int ggml_metal_op_flash_attn_ext_sparse(ggml_metal_op_t ctx, ggml_tensor * op,
+        ggml_metal_buffer_id bid_tmp, ggml_metal_buffer_id bid_idx) {
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_tensor * q = op->src[0];
+    const ggml_tensor * k = op->src[1];
+    const ggml_tensor * v = op->src[2];
+    const ggml_tensor * m = op->src[3];
+
+    const int32_t n_kv_max = ggml_metal_op_flash_attn_ext_n_kv_max(op);
+
+    float scale;
+    memcpy(&scale, ((const int32_t *) op->op_params) + 0, sizeof(scale));
+
+    // the cells each row keeps
+    {
+        const int64_t n = std::min(k->ne[1], m->ne[0]);
+
+        ggml_metal_kargs_flash_attn_ext_sparse_idx args = {
+            /*.ne01     =*/ (int32_t) q->ne[1],
+            /*.n        =*/ (int32_t) n,
+            /*.ne32     =*/ (int32_t) m->ne[2],
+            /*.ne33     =*/ (int32_t) m->ne[3],
+            /*.nb31     =*/ m->nb[1],
+            /*.nb32     =*/ m->nb[2],
+            /*.nb33     =*/ m->nb[3],
+            /*.n_kv_max =*/ n_kv_max,
+        };
+
+        if (q->ne[1] <= FA_SPARSE_FEW_ROWS) {
+            // count each chunk, then list each chunk's cells after the earlier chunks'
+            const int64_t n_chunks = (n + FA_SPARSE_CHUNK - 1)/FA_SPARSE_CHUNK;
+
+            ggml_metal_buffer_id bid_cnt = bid_idx;
+            bid_cnt.offs += GGML_PAD(sizeof(int32_t)*(size_t) (n_kv_max + 1)*q->ne[1]*m->ne[2]*m->ne[3], 32);
+
+            auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_sparse_idx(lib, "kernel_flash_attn_ext_sparse_cnt");
+            auto pipeline1 = ggml_metal_library_get_pipeline_flash_attn_ext_sparse_idx(lib, "kernel_flash_attn_ext_sparse_put");
+            GGML_ASSERT(FA_SPARSE_CHUNK_NTH <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline0));
+            GGML_ASSERT(FA_SPARSE_CHUNK_NTH <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline1));
+
+            ggml_metal_encoder_set_pipeline(enc, pipeline0);
+            ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(m), 1);
+            ggml_metal_encoder_set_buffer  (enc, bid_cnt, 2);
+            ggml_metal_encoder_set_threadgroup_memory_size(enc, 32*sizeof(int32_t), 0);
+            ggml_metal_encoder_dispatch_threadgroups(enc, n_chunks, q->ne[1], m->ne[2]*m->ne[3], FA_SPARSE_CHUNK_NTH, 1, 1);
+
+            ggml_metal_op_concurrency_reset(ctx);
+
+            ggml_metal_encoder_set_pipeline(enc, pipeline1);
+            ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(m), 1);
+            ggml_metal_encoder_set_buffer  (enc, bid_cnt, 2);
+            ggml_metal_encoder_set_buffer  (enc, bid_idx, 3);
+            ggml_metal_encoder_set_threadgroup_memory_size(enc, 64*sizeof(int32_t), 0);
+            ggml_metal_encoder_dispatch_threadgroups(enc, n_chunks, q->ne[1], m->ne[2]*m->ne[3], FA_SPARSE_CHUNK_NTH, 1, 1);
+        } else {
+            auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_sparse_idx(lib, "kernel_flash_attn_ext_sparse_idx");
+
+            const int nth = std::min(1024, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline))/32*32;
+            GGML_ASSERT(nth >= 32);
+
+            ggml_metal_encoder_set_pipeline(enc, pipeline);
+            ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(m), 1);
+            ggml_metal_encoder_set_buffer  (enc, bid_idx, 2);
+
+            ggml_metal_encoder_set_threadgroup_memory_size(enc, 32*sizeof(int32_t), 0);
+
+            ggml_metal_encoder_dispatch_threadgroups(enc, q->ne[1], m->ne[2], m->ne[3], nth, 1, 1);
+        }
+    }
+
+    ggml_metal_op_concurrency_reset(ctx);
+
+    // the query heads of a K/V head share its cells: NSG simdgroups, NH heads each
+    const int32_t G = q->ne[2]/k->ne[2];
+
+    int32_t nsg = std::min<int32_t>(G, 4);
+    int32_t nh  = (G + nsg - 1)/nsg;
+    while (nh > 4) {
+        nsg *= 2;
+        nh   = (G + nsg - 1)/nsg;
+    }
+
+    // a few rows split their cells among workgroups, combined as the vector kernel's are (its temp buffer holds 32 rows)
+    const int32_t nwg = q->ne[1] <= 32 ? 32 : 1;
+
+    ggml_metal_kargs_flash_attn_ext_sparse args = {
+        /*.ne01     =*/ (int32_t) q->ne[1],
+        /*.ne02     =*/ (int32_t) q->ne[2],
+        /*.ne03     =*/ (int32_t) q->ne[3],
+        /*.nb01     =*/ q->nb[1],
+        /*.nb02     =*/ q->nb[2],
+        /*.nb03     =*/ q->nb[3],
+        /*.ne_12_2  =*/ (int32_t) k->ne[2],
+        /*.ne_12_3  =*/ (int32_t) k->ne[3],
+        /*.nb11     =*/ k->nb[1],
+        /*.nb12     =*/ k->nb[2],
+        /*.nb13     =*/ k->nb[3],
+        /*.nb21     =*/ v->nb[1],
+        /*.nb22     =*/ v->nb[2],
+        /*.nb23     =*/ v->nb[3],
+        /*.ne33     =*/ (int32_t) m->ne[3],
+        /*.nb31     =*/ m->nb[1],
+        /*.nb33     =*/ m->nb[3],
+        /*.ne1      =*/ (int32_t) op->ne[1],
+        /*.ne2      =*/ (int32_t) op->ne[2],
+        /*.ne3      =*/ (int32_t) op->ne[3],
+        /*.scale    =*/ scale,
+        /*.n_kv_max =*/ n_kv_max,
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_sparse(lib, op, nwg, nh);
+    GGML_ASSERT(nsg*32 <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+
+    ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(op);
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(q), 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(k), 2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(v), 3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(m), 4);
+    ggml_metal_encoder_set_buffer  (enc, bid_idx, 5);
+    ggml_metal_encoder_set_buffer  (enc, nwg == 1 ? bid_dst : bid_tmp, 6);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, q->ne[1], k->ne[2], q->ne[3]*nwg, 32, nsg, 1);
+
+    if (nwg > 1) {
+        ggml_metal_op_concurrency_reset(ctx);
+
+        ggml_metal_kargs_flash_attn_ext_vec_reduce args0 = {
+            /*.nrows =*/ (int32_t) (op->ne[1]*op->ne[2]*op->ne[3]),
+        };
+
+        auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_vec_reduce(lib, op, v->ne[0], nwg);
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline0);
+        ggml_metal_encoder_set_bytes   (enc, &args0, sizeof(args0), 0);
+        ggml_metal_encoder_set_buffer  (enc, bid_tmp, 1);
+        ggml_metal_encoder_set_buffer  (enc, bid_dst, 2);
+
+        ggml_metal_encoder_dispatch_threadgroups(enc, args0.nrows, 1, 1, 32*nwg, 1, 1);
+    }
+
+    return 1;
+}
+
 // One encoding of a flash attention over the query rows that op holds. The extra buffers (padding, mask blocks,
 // workgroup results) are the ones of the whole attention (ggml_metal_op_flash_attn_ext).
 static int ggml_metal_op_flash_attn_ext_rows(ggml_metal_op_t ctx, ggml_tensor * op,
@@ -3281,6 +3516,13 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
 
     ggml_metal_buffer_id bid_tmp = bid_blk;
     bid_tmp.offs += ggml_metal_op_flash_attn_ext_extra_blk(op);
+
+    if (ggml_metal_op_flash_attn_ext_use_sparse(op)) {
+        ggml_metal_buffer_id bid_idx = bid_tmp;
+        bid_idx.offs += ggml_metal_op_flash_attn_ext_extra_tmp(op);
+
+        return ggml_metal_op_flash_attn_ext_sparse(ctx, op, bid_tmp, bid_idx);
+    }
 
     const ggml_tensor * q    = op->src[0];
     const ggml_tensor * mask = op->src[3];
