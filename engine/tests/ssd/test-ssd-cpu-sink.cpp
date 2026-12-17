@@ -4762,7 +4762,9 @@ static void rows_tests(fixture_inputs & inputs, int threads, int depth) {
     // A device run plans the next layer's prefetch on the planner thread once it has returned its routes
     // (SSDTEST_METAL_EXPERTS turns that on): the next layer's hinted experts are in the RAM cache, read ahead, when its
     // run comes, as they are when the run plans first (SSDTEST_METAL_PLAN_ASYNC=0), and that run reads none of them.
-    for (const char * async : { "0", "1" }) {
+    // A run with reads of its own (two experts not cached) plans before it waits for them, so the next layer's run,
+    // straight after it, finds its hinted experts planned (read, or in flight) and reads none of them itself.
+    for (const char * async : { "0", "1" }) for (const bool own_reads : { false, true }) {
         ::setenv("SSDTEST_METAL_EXPERTS", "1", 1);
         ::setenv("SSDTEST_METAL_PLAN_ASYNC", async, 1);
         scoped_fixture_input policy(inputs, "cache_policy", "lru");
@@ -4799,14 +4801,21 @@ static void rows_tests(fixture_inputs & inputs, int threads, int depth) {
         // two new experts: the layer's six slots (one the stand-in) hold them beside the two it has
         const int32_t hint[] = { 12, 13 };
         ssd_cpu_sink_prefetch_hint(sink.get(), 2, hint, 2);
-        device_run(make_rows(1, 2, { 1, 2 }), 82);
-        std::this_thread::sleep_for(std::chrono::milliseconds(100)); // the plan, then its reads, land
+        if (own_reads) {
+            device_run(make_rows(1, 2, { 3, 4 }), 82); // layer 1's experts 3 and 4 are read, into its free slots
+            require(stats.cache_misses == 2 && stats.read_requests > 0, std::string("device_plan: layer 1's run missed ") +
+                std::to_string(stats.cache_misses) + " experts and made " + std::to_string(stats.read_requests) +
+                " reads, not 2 and some (plan_async=" + async + ")");
+        } else {
+            device_run(make_rows(1, 2, { 1, 2 }), 82);
+            std::this_thread::sleep_for(std::chrono::milliseconds(100)); // the plan, then its reads, land
+        }
         device_run(make_rows(2, 2, { 12, 13 }), 83);
         require(stats.cache_misses == 0 && stats.cache_hits == 2 && stats.read_requests == 0,
             std::string("device_plan: the next layer's hinted experts were not read ahead (plan_async=") + async +
-            "): hits " + std::to_string(stats.cache_hits) + " misses " + std::to_string(stats.cache_misses) +
-            " reads " + std::to_string(stats.read_requests));
-        std::printf("case=rows_device_plan plan_async=%s hits=%llu status=PASS\n", async,
+            (own_reads ? ", after reads of its own" : "") + "): hits " + std::to_string(stats.cache_hits) +
+            " misses " + std::to_string(stats.cache_misses) + " reads " + std::to_string(stats.read_requests));
+        std::printf("case=rows_device_plan plan_async=%s own_reads=%d hits=%llu status=PASS\n", async, int(own_reads),
             (unsigned long long) stats.cache_hits);
     }
 #endif
