@@ -3048,3 +3048,39 @@ ggml_backend_buffer_t ggml_backend_cpu_buffer_from_ptr(void * ptr, size_t size) 
     GGML_ASSERT((uintptr_t)ptr % TENSOR_ALIGNMENT == 0 && "buffer pointer must be aligned");
     return ggml_backend_buffer_init(ggml_backend_cpu_buffer_from_ptr_type(), ggml_backend_cpu_buffer_from_ptr_i, ptr, size);
 }
+
+// The GPU's expert lookup (ggml-ssd-gate.h)
+#include "ggml-ssd-gate.h"
+
+static std::atomic<ggml_custom_op_t> ggml_ssd_gate_function{nullptr};
+
+void ggml_ssd_gate_set_fun(ggml_custom_op_t fun) {
+    ggml_ssd_gate_function.store(fun);
+}
+
+ggml_custom_op_t ggml_ssd_gate_fun(void) {
+    return ggml_ssd_gate_function.load();
+}
+
+bool ggml_ssd_gate_wanted(void) {
+    static const bool on = [] {
+        const char * v = getenv("SSDTEST_METAL_GATE");
+        return v && atoi(v) > 0;
+    }();
+    return on;
+}
+
+bool ggml_ssd_gate_is(const struct ggml_tensor * node) {
+    if (!node || node->op != GGML_OP_CUSTOM) {
+        return false;
+    }
+    struct ggml_custom_op_params p;
+    memcpy(&p, node->op_params, sizeof(p));
+    const ggml_custom_op_t fun = ggml_ssd_gate_fun();
+    if (!fun || p.fun != fun || !p.userdata) {
+        return false;
+    }
+    const struct ggml_ssd_gate_info * info = (const struct ggml_ssd_gate_info *) p.userdata;
+    return info->magic == GGML_SSD_GATE_MAGIC;
+}
+

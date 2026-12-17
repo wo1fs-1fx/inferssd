@@ -1,6 +1,7 @@
 #import "ggml-metal-device.h"
 
 #import "ggml-impl.h"
+#import "ggml-ssd-gate.h"
 
 #include <Foundation/Foundation.h>
 
@@ -413,8 +414,9 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
 
         id<MTLDevice> device = ggml_metal_device_get_obj(lib->dev);
         id<MTLComputePipelineState> obj = nil;
-        if (ggml_metal_icb_mode()) {
-            // a pipeline an indirect command buffer's command can use (ggml_metal_encoder in ICB mode)
+        if (ggml_metal_icb_mode() || ggml_ssd_gate_wanted()) {
+            // a pipeline an indirect command buffer's command can use (ggml_metal_encoder in ICB mode, or recording a
+            // decode step for the GPU expert lookup)
             MTLComputePipelineDescriptor * pdesc = [[MTLComputePipelineDescriptor alloc] init];
             pdesc.computeFunction = mtl_function;
             pdesc.supportIndirectCommandBuffers = YES;
@@ -487,13 +489,16 @@ int ggml_metal_icb_mode(void) {
 }
 
 enum {
-    GGML_METAL_ICB_BINDS = 16,  // buffer indices a command binds (the ops use 0-7)
-    GGML_METAL_ICB_TGMEM = 2,   // threadgroup memory indices (the ops use 0)
+    GGML_METAL_ICB_BINDS = 16,   // buffer indices a command binds (the ops use 0-9)
+    GGML_METAL_ICB_TGMEM = 2,    // threadgroup memory indices (the ops use 0)
+    GGML_METAL_ICB_RANGES = 512, // execution ranges a recording holds (a decode step: one a routed layer)
 };
 
 struct ggml_metal_icb_block {
     id<MTLIndirectCommandBuffer> icb;
     id<MTLBuffer> args;          // set_bytes' data, each at a multiple of 256 bytes
+    id<MTLBuffer> ranges;        // a recording's execution ranges as the GPU reads them (location, length)
+    id<MTLBuffer> control;       // control[0]: the range whose gate stopped the step, or -1
     NSUInteger capacity;         // commands
     size_t args_size;
     NSUInteger used;             // commands its last encoder recorded (reset when it comes back)
@@ -531,7 +536,9 @@ static struct ggml_metal_icb_block * ggml_metal_icb_take(id<MTLDevice> device) {
     [desc release];
     b->args_size = args_size;
     b->args = [device newBufferWithLength:args_size options:MTLResourceStorageModeShared];
-    GGML_ASSERT(b->icb && b->args && "an indirect command buffer for ICB mode");
+    b->ranges = [device newBufferWithLength:GGML_METAL_ICB_RANGES * 2 * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+    b->control = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    GGML_ASSERT(b->icb && b->args && b->ranges && b->control && "an indirect command buffer for ICB mode");
     return b;
 }
 
@@ -549,6 +556,8 @@ static void ggml_metal_icb_give_back(struct ggml_metal_icb_block * b) {
     if (b) {
         [b->icb release];
         [b->args release];
+        [b->ranges release];
+        [b->control release];
         free(b);
     }
 }
@@ -568,6 +577,12 @@ struct ggml_metal_encoder {
     uint32_t tgmem_set;
     NSUInteger n;                                   // commands recorded
     size_t args_used;
+    // a recording (an encoder made without a command buffer): its execution ranges, each ended by a gate or the end
+    bool record_only;
+    int n_ranges;
+    uint32_t range_loc[GGML_METAL_ICB_RANGES];
+    uint32_t range_len[GGML_METAL_ICB_RANGES];
+    int32_t  range_gate[GGML_METAL_ICB_RANGES];     // the graph node of the gate that ends it, or -1
     // the distinct buffers the commands bind (open addressing on the pointer), declared resident where the ICB runs
     void ** used;
     int n_used, used_cap;
@@ -598,10 +613,37 @@ static void ggml_metal_encoder_use(ggml_metal_encoder_t e, id<MTLBuffer> buf) {
     }
 }
 
+// The GPU expert lookup's recordings (ggml_metal_encoder_init without a command buffer) record into an ICB taken from
+// the pool and keep it until they are freed; buffers made or freed since a recording mean it may bind memory that is no
+// longer there, so the backend records the step again (ggml_metal_buffers_changed).
+static atomic_ullong ggml_metal_buffer_changes = 0;
+
+unsigned long long ggml_metal_buffers_changed(void) {
+    return atomic_load(&ggml_metal_buffer_changes);
+}
+
+static void ggml_metal_buffer_changed(void) {
+    atomic_fetch_add(&ggml_metal_buffer_changes, 1);
+}
+
+ggml_metal_encoder_t ggml_metal_encoder_init_recording(ggml_metal_device_t dev, bool concurrent) {
+    ggml_metal_encoder_t res = calloc(1, sizeof(struct ggml_metal_encoder));
+    // a recording: nothing runs until ggml_metal_encoder_run
+    res->icb = ggml_metal_icb_take((id<MTLDevice>) ggml_metal_device_get_obj(dev));
+    res->concurrent = concurrent;
+    res->record_only = true;
+    res->n_ranges = 1;
+    res->range_loc[0] = 0;
+    res->range_gate[0] = -1;
+    return res;
+}
+
 ggml_metal_encoder_t ggml_metal_encoder_init(ggml_metal_cmd_buf_t cmd_buf_raw, bool concurrent) {
     ggml_metal_encoder_t res = calloc(1, sizeof(struct ggml_metal_encoder));
 
     id<MTLCommandBuffer> cmd_buf = (id<MTLCommandBuffer>) cmd_buf_raw;
+
+    GGML_ASSERT(cmd_buf && "ggml_metal_encoder_init_recording makes an encoder without a command buffer");
 
     if (concurrent) {
         res->obj = [cmd_buf computeCommandEncoderWithDispatchType: MTLDispatchTypeConcurrent];
@@ -626,9 +668,96 @@ ggml_metal_encoder_t ggml_metal_encoder_init(ggml_metal_cmd_buf_t cmd_buf_raw, b
 }
 
 void ggml_metal_encoder_free(ggml_metal_encoder_t encoder) {
-    [encoder->obj release];
+    if (encoder->record_only) {
+        encoder->icb->used = encoder->n;
+        ggml_metal_icb_give_back(encoder->icb);
+    } else {
+        [encoder->obj release];
+    }
     free(encoder->used);
     free(encoder);
+}
+
+int ggml_metal_encoder_range(ggml_metal_encoder_t encoder) {
+    return encoder->n_ranges - 1;
+}
+
+int ggml_metal_encoder_n_ranges(ggml_metal_encoder_t encoder) {
+    return encoder->n_ranges;
+}
+
+int ggml_metal_encoder_ranges_max(void) {
+    return GGML_METAL_ICB_RANGES;
+}
+
+bool ggml_metal_encoder_recording(ggml_metal_encoder_t encoder) {
+    return encoder->record_only;
+}
+
+struct ggml_metal_buffer_id ggml_metal_encoder_ranges_id(ggml_metal_encoder_t encoder) {
+    struct ggml_metal_buffer_id res = { (void *) encoder->icb->ranges, 0 };
+    return res;
+}
+
+struct ggml_metal_buffer_id ggml_metal_encoder_control_id(ggml_metal_encoder_t encoder) {
+    struct ggml_metal_buffer_id res = { (void *) encoder->icb->control, 0 };
+    return res;
+}
+
+void ggml_metal_encoder_cut(ggml_metal_encoder_t encoder, int gate_node) {
+    GGML_ASSERT(encoder->record_only);
+    GGML_ASSERT(encoder->n_ranges < GGML_METAL_ICB_RANGES && "a recording with more execution ranges than it holds");
+    const int r = encoder->n_ranges - 1;
+    encoder->range_len[r] = (uint32_t) encoder->n - encoder->range_loc[r];
+    encoder->range_gate[r] = gate_node;
+    encoder->range_loc[r + 1] = (uint32_t) encoder->n;
+    encoder->range_gate[r + 1] = -1;
+    encoder->n_ranges = r + 2;
+    // the next range starts after the gate: nothing of it may start before the gate has run (the parent encoder's
+    // memory barrier between executions orders them; its first command has no ICB barrier of its own)
+    encoder->barrier = false;
+}
+
+int ggml_metal_encoder_range_gate(ggml_metal_encoder_t encoder, int r) {
+    return r >= 0 && r < encoder->n_ranges ? encoder->range_gate[r] : -1;
+}
+
+void ggml_metal_encoder_run(ggml_metal_encoder_t encoder, ggml_metal_cmd_buf_t cmd_buf_raw, int first) {
+    GGML_ASSERT(encoder->record_only);
+    struct ggml_metal_icb_block * b = encoder->icb;
+    id<MTLCommandBuffer> cmd_buf = (id<MTLCommandBuffer>) cmd_buf_raw;
+    uint32_t * ranges = (uint32_t *) b->ranges.contents;
+    for (int r = first; r < encoder->n_ranges; ++r) {
+        ranges[2*r + 0] = encoder->range_loc[r];
+        ranges[2*r + 1] = encoder->range_len[r];
+    }
+    ((int32_t *) b->control.contents)[0] = -1;
+    id<MTLComputeCommandEncoder> enc = [cmd_buf computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    if (encoder->n_used > 0) {
+        id<MTLResource> * list = malloc(sizeof(id<MTLResource>) * encoder->n_used);
+        int k = 0;
+        for (int i = 0; i < encoder->used_cap; ++i) {
+            if (encoder->used[i]) { list[k++] = (id<MTLResource>) encoder->used[i]; }
+        }
+        [enc useResources:list count:k usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+        free(list);
+    }
+    [enc useResource:b->args usage:MTLResourceUsageRead];
+    [enc useResource:b->ranges usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+    [enc useResource:b->control usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+    for (int r = first; r < encoder->n_ranges; ++r) {
+        if (encoder->range_len[r] == 0) {
+            continue;
+        }
+        [enc executeCommandsInBuffer:b->icb indirectBuffer:b->ranges indirectBufferOffset:(NSUInteger) r * 2 * sizeof(uint32_t)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    }
+    [enc endEncoding];
+}
+
+int ggml_metal_encoder_stopped(ggml_metal_encoder_t encoder) {
+    GGML_ASSERT(encoder->record_only);
+    return ((const int32_t *) encoder->icb->control.contents)[0];
 }
 
 void ggml_metal_encoder_debug_group_push(ggml_metal_encoder_t encoder, const char * name) {
@@ -734,6 +863,13 @@ void ggml_metal_encoder_memory_barrier(ggml_metal_encoder_t encoder) {
 }
 
 void ggml_metal_encoder_end_encoding(ggml_metal_encoder_t encoder) {
+    if (encoder->record_only) {
+        // the last range ends with the recording
+        const int r = encoder->n_ranges - 1;
+        encoder->range_len[r] = (uint32_t) encoder->n - encoder->range_loc[r];
+        encoder->icb->used = encoder->n;
+        return;
+    }
     if (encoder->icb) {
         struct ggml_metal_icb_block * b = encoder->icb;
         if (encoder->n > 0) {
@@ -1287,6 +1423,9 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
     }
 
     switch (op->op) {
+        case GGML_OP_CUSTOM:
+            // the GPU expert lookup's gate (ggml-ssd-gate.h); no other custom op runs here
+            return ggml_ssd_gate_wanted() && ggml_ssd_gate_is(op);
         case GGML_OP_SCALE:
         case GGML_OP_FILL:
         case GGML_OP_CLAMP:
@@ -1712,6 +1851,7 @@ static void * ggml_metal_host_malloc(size_t n) {
 }
 
 ggml_metal_buffer_t ggml_metal_buffer_init(ggml_metal_device_t dev, size_t size, bool shared) {
+    ggml_metal_buffer_changed();
     ggml_metal_buffer_t res = calloc(1, sizeof(struct ggml_metal_buffer));
 
     res->dev = dev;
@@ -1787,6 +1927,7 @@ ggml_metal_buffer_t ggml_metal_buffer_map(ggml_metal_device_t dev, void * ptr, s
 
 ggml_metal_buffer_t ggml_metal_buffer_map_ext(ggml_metal_device_t dev, void * ptr, size_t size, size_t max_tensor_size,
                                               bool resident) {
+    ggml_metal_buffer_changed();
     ggml_metal_buffer_t res = calloc(1, sizeof(struct ggml_metal_buffer));
 
     res->dev = dev;
@@ -1891,6 +2032,7 @@ bool ggml_metal_device_supports_growable(ggml_metal_device_t dev) {
 }
 
 ggml_metal_buffer_t ggml_metal_buffer_init_growable(ggml_metal_device_t dev, size_t size) {
+    ggml_metal_buffer_changed();
 #if TARGET_OS_OSX
     const struct ggml_metal_device_props * props_dev = ggml_metal_device_get_props(dev);
     if (!props_dev->use_shared_buffers) {
@@ -1997,6 +2139,7 @@ bool ggml_metal_buffer_set_committed(ggml_metal_buffer_t buf, size_t bytes) {
     if (!buf->growable) {
         return true;
     }
+    ggml_metal_buffer_changed();
 
     const size_t size_page = sysconf(_SC_PAGESIZE);
     const size_t target = MIN(buf->all_size, (bytes + size_page - 1)/size_page*size_page);
@@ -2025,6 +2168,7 @@ size_t ggml_metal_buffer_get_committed(ggml_metal_buffer_t buf) {
 }
 
 void ggml_metal_buffer_free(ggml_metal_buffer_t buf) {
+    ggml_metal_buffer_changed();
     ggml_metal_device_rsets_rm(buf->dev, buf->rset);
 
     for (int i = 0; i < buf->n_buffers; i++) {

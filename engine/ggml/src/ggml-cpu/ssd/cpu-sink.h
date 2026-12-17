@@ -223,6 +223,17 @@ GGML_BACKEND_API bool ssd_cpu_sink_resolve_rows(
         struct ssd_cpu_sink_stats * stats, char * error, size_t error_size);
 // The device runs so far, to stderr.
 GGML_BACKEND_API void ssd_cpu_sink_device_report(struct ssd_cpu_sink * sink);
+// The GPU expert lookup (ggml-ssd-gate.h): for a device's import of layer `layer` (device->base, bytes, generation,
+// align; offsets and weights unused), each expert's three payloads' offsets (role-major in each row: up, gate, down; in
+// units of align from base) where the RAM cache holds it inside the import as a run would find it, -1 where it does
+// not; table is [n_expert][3]. *version is the state the table was made from (the import and the expert each slot
+// holds): when they are as they were, nothing is written and false comes back. An import at another generation gives
+// every expert -1 (the CPU resolves such a layer).
+GGML_BACKEND_API bool ssd_cpu_sink_device_table(struct ssd_cpu_sink * sink, int32_t layer,
+        const struct ssd_cpu_sink_device * device, int32_t * table, int32_t n_expert, uint64_t * version);
+// The experts a device found in the RAM cache itself (a gate's usage log; dropped routes -1): counted as a run's hits
+// are, the token's selection once a layer, so that the cache's policy keeps them.
+GGML_BACKEND_API void ssd_cpu_sink_device_touch(struct ssd_cpu_sink * sink, int32_t layer, const int32_t * ids, int n);
 
 GGML_BACKEND_API bool ssd_cpu_sink_run_rows(
         struct ssd_cpu_sink * sink, int32_t layer, const float * input,

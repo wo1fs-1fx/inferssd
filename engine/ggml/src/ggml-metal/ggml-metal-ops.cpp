@@ -7,6 +7,7 @@
 #include "ggml-metal-impl.h"
 #include "ggml-metal-common.h"
 #include "ggml-metal-device.h"
+#include "ggml-ssd-gate.h"
 
 #include <cassert>
 #include <algorithm>
@@ -39,7 +40,9 @@ struct ggml_metal_op {
         int  debug_fusion) {
         this->dev             = dev;
         this->lib             = ggml_metal_device_get_library(dev);
-        this->enc             = ggml_metal_encoder_init(cmd_buf, use_concurrency);
+        // without a command buffer, a recording (the GPU expert lookup's decode step, ggml-ssd-gate.h)
+        this->enc             = cmd_buf ? ggml_metal_encoder_init(cmd_buf, use_concurrency) :
+                                          ggml_metal_encoder_init_recording(dev, use_concurrency);
         this->mem_ranges      = ggml_mem_ranges_init(debug_graph);
         this->idx_start       = idx_start;
         this->idx_end         = idx_end;
@@ -63,8 +66,10 @@ struct ggml_metal_op {
     }
 
     ~ggml_metal_op() {
-        ggml_metal_encoder_end_encoding(this->enc);
-        ggml_metal_encoder_free(this->enc);
+        if (this->enc) {
+            ggml_metal_encoder_end_encoding(this->enc);
+            ggml_metal_encoder_free(this->enc);
+        }
         ggml_mem_ranges_free(this->mem_ranges);
     }
 
@@ -75,6 +80,12 @@ struct ggml_metal_op {
     ggml_tensor * node(int i) const {
         assert(i >= 0 && i < (int) idxs.size());
         return ggml_graph_node(gf, idxs[i]);
+    }
+
+    // the graph's index of node i
+    int node_index(int i) const {
+        assert(i >= 0 && i < (int) idxs.size());
+        return idxs[i];
     }
 
     bool can_fuse(int i0, const ggml_op * ops, int n_ops) const {
@@ -352,6 +363,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
         case GGML_OP_GET_ROWS:
             {
                 n_fuse = ggml_metal_op_get_rows(ctx, idx);
+            } break;
+        case GGML_OP_CUSTOM:
+            {
+                n_fuse = ggml_metal_op_ssd_gate(ctx, idx);
             } break;
         case GGML_OP_SET_ROWS:
             {
@@ -1191,6 +1206,74 @@ int ggml_metal_op_get_rows(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_dispatch_threadgroups(enc, nw0*ne10, ne11, ne12, nth, 1, 1);
 
     return 1;
+}
+
+// The GPU expert lookup's gate (ggml-ssd-gate.h, kernel_ssd_gate): the layer's routes looked up in the runtime's table;
+// its execution range ends with it, so that a miss can switch the rest of the step off.
+int ggml_metal_op_ssd_gate(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    GGML_ASSERT(ggml_ssd_gate_is(op));
+    GGML_ASSERT(ggml_metal_encoder_recording(enc) && "a gate runs only in a recording of the decode step");
+
+    struct ggml_custom_op_params p;
+    memcpy(&p, op->op_params, sizeof(p));
+    const struct ggml_ssd_gate_info * info = (const struct ggml_ssd_gate_info *) p.userdata;
+
+    const ggml_tensor * ids   = op->src[1];
+    const ggml_tensor * win   = op->src[2];
+    const ggml_tensor * table = op->src[3];
+    const ggml_tensor * wout  = op->src[4];
+    const ggml_tensor * cpu   = op->src[5];
+    const ggml_tensor * usage = op->src[6];
+    GGML_ASSERT(ids && win && table && wout && cpu && usage);
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids) && table->type == GGML_TYPE_I32 && usage->type == GGML_TYPE_I32);
+    GGML_ASSERT(op->type == GGML_TYPE_I32 && ggml_is_contiguous(op) && op->ne[2] == 3);
+
+    ggml_metal_kargs_ssd_gate args = {
+        /*.nslots       =*/ (int32_t) op->ne[0],
+        /*.ntokens      =*/ (int32_t) op->ne[1],
+        /*.n_expert     =*/ info->n_expert,
+        /*.table_layer  =*/ info->table_layer,
+        /*.usage_stride =*/ info->usage_stride,
+        /*.latent       =*/ (int32_t) cpu->ne[0],
+        /*.range        =*/ ggml_metal_encoder_range(enc),
+        /*.n_ranges     =*/ ggml_metal_encoder_ranges_max(),
+        /*.nb_in1       =*/ win->nb[1],
+        /*.nb_in2       =*/ win->nb[2],
+        /*.nb_w1        =*/ wout->nb[1],
+        /*.nb_w2        =*/ wout->nb[2],
+        /*.nb_c1        =*/ cpu->nb[1],
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_ssd_gate(lib);
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(ids),   1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(win),   2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(table), 3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(wout),  4);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(cpu),   5);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(usage), 6);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),    7);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_encoder_ranges_id(enc),  8);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_encoder_control_id(enc), 9);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, 256, 1, 1);
+
+    ggml_metal_encoder_cut(enc, ctx->node_index(idx));
+
+    return 1;
+}
+
+ggml_metal_encoder_t ggml_metal_op_take_encoder(ggml_metal_op_t ctx) {
+    ggml_metal_encoder_t enc = ctx->enc;
+    ctx->enc = nullptr;
+    return enc;
 }
 
 int ggml_metal_op_set_rows(ggml_metal_op_t ctx, int idx) {

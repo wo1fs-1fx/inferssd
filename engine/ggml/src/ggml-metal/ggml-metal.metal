@@ -11505,3 +11505,80 @@ kernel void kernel_count_equal(
 typedef decltype(kernel_count_equal<int32_t>) kernel_count_equal_t;
 
 template [[host_name("kernel_count_equal_i32")]] kernel kernel_count_equal_t kernel_count_equal<int32_t>;
+
+// The GPU's expert lookup (ggml-ssd-gate.h, SSDTEST_METAL_GATE=1): a decode layer's routed experts looked up in the
+// table the SSD runtime keeps of the RAM cache (each expert's three payloads' offsets in the layer's import, in units of
+// 32 bytes, -1 where it is not there). All there: each route's offsets and weight for the GPU's MUL_MAT_IDs (a dropped
+// route, -1, borrows the first live route's payloads at zero weight, as the CPU's resolver does), the CPU's part zeroed,
+// the routes' experts in the usage log (the runtime counts them as the cache's hits). Not all there, or no live route:
+// the step stops at this layer, the gate's execution range being its last: every later range's length goes to 0 and
+// control[0] says which range stopped; the backend calls the resolver for this layer on the CPU and runs the rest.
+kernel void kernel_ssd_gate(
+        constant ggml_metal_kargs_ssd_gate & args [[buffer(0)]],
+        device const int32_t * ids      [[buffer(1)]],
+        device const char    * win      [[buffer(2)]],
+        device const int32_t * table    [[buffer(3)]],
+        device       char    * wout     [[buffer(4)]],
+        device       char    * cpu_part [[buffer(5)]],
+        device       int32_t * usage    [[buffer(6)]],
+        device       int32_t * offsets  [[buffer(7)]],
+        device       uint2   * ranges   [[buffer(8)]],
+        device       int32_t * control  [[buffer(9)]],
+        uint tid [[thread_position_in_threadgroup]],
+        uint ntg [[threads_per_threadgroup]]) {
+    threadgroup atomic_int miss;
+    threadgroup atomic_int first_live;
+    if (tid == 0) {
+        atomic_store_explicit(&miss, 0, memory_order_relaxed);
+        atomic_store_explicit(&first_live, 0x7fffffff, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int n = args.nslots*args.ntokens;
+    device const int32_t * tab = table + (int64_t) args.table_layer*args.n_expert*3;
+    for (int k = tid; k < n; k += ntg) {
+        const int e = ids[k];
+        if (e < 0) {
+            continue;
+        }
+        atomic_fetch_min_explicit(&first_live, k, memory_order_relaxed);
+        if (e >= args.n_expert || tab[e*3 + 0] < 0 || tab[e*3 + 1] < 0 || tab[e*3 + 2] < 0) {
+            atomic_store_explicit(&miss, 1, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int f = atomic_load_explicit(&first_live, memory_order_relaxed);
+    if (atomic_load_explicit(&miss, memory_order_relaxed) != 0 || f == 0x7fffffff) {
+        if (tid == 0) {
+            control[0] = args.range;
+        }
+        for (int j = args.range + 1 + (int) tid; j < args.n_ranges; j += ntg) {
+            ranges[j].y = 0;
+        }
+        return;
+    }
+
+    const int ef = ids[f];
+    device int32_t * log = usage + (int64_t) args.table_layer*args.usage_stride;
+    for (int k = tid; k < n; k += ntg) {
+        const int e = ids[k];
+        const int s = k % args.nslots;
+        const int t = k / args.nslots;
+        const int src = e >= 0 ? e : ef;
+        for (int r = 0; r < 3; ++r) {
+            offsets[r*n + k] = tab[src*3 + r];
+        }
+        const float w = e >= 0 ? *((device const float *) (win + s*args.nb_in1 + t*args.nb_in2)) : 0.0f;
+        *((device float *) (wout + s*args.nb_w1 + t*args.nb_w2)) = w;
+        log[1 + k] = e;
+    }
+    if (tid == 0) {
+        log[0] = n;
+    }
+    for (int i = tid; i < args.latent*args.ntokens; i += ntg) {
+        const int t = i / args.latent;
+        const int c = i - t*args.latent;
+        *((device float *) (cpu_part + t*args.nb_c1) + c) = 0.0f;
+    }
+}
+

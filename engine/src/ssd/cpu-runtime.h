@@ -6,6 +6,7 @@
 #include "ggml-ssd/settings/settings.h"
 #include "ggml-ssd/telemetry/telemetry.h"
 #include "ggml-ssd/store/expert-layout.h"
+#include "ggml-ssd-gate.h"
 
 #include <cerrno>
 #include <algorithm>
@@ -79,6 +80,8 @@ struct llama_ssd_cpu_sink_runtime {
     decltype(&ssd_cpu_sink_resolve_rows) resolve_rows = nullptr;
     decltype(&ssd_cpu_sink_arena_layer) arena_layer = nullptr;
     decltype(&ssd_cpu_sink_device_report) device_report = nullptr;
+    decltype(&ssd_cpu_sink_device_table) device_table = nullptr;
+    decltype(&ssd_cpu_sink_device_touch) device_touch = nullptr;
     bool sequence_known = false;
     llama_seq_id sequence = 0;
     bool cache_decode_active = false;
@@ -169,6 +172,8 @@ struct llama_ssd_cpu_sink_runtime {
         resolve_rows = cpu_api->resolve_rows;
         arena_layer = cpu_api->arena_layer;
         device_report = cpu_api->device_report;
+        device_table = cpu_api->device_table;
+        device_touch = cpu_api->device_touch;
         constexpr int ring_experts = 8;
         char error[512] = {};
         sink = create(&settings, &services, layout.abi(), error, sizeof(error));
@@ -371,6 +376,12 @@ inline bool llama_ssd_metal_experts_wanted() {
     return on;
 }
 
+// SSDTEST_METAL_GATE=1 (with the GPU path): the GPU looks a decode layer's experts up itself in a table of the RAM
+// cache and stops a decode step only at a layer with an expert not there, where the resolver runs (ggml-ssd-gate.h).
+inline bool llama_ssd_metal_gate_wanted() {
+    return llama_ssd_metal_experts_wanted() && ggml_ssd_gate_wanted();
+}
+
 struct llama_ssd_metal_layer {
     const char * base = nullptr;   // the import: the layer's slots in the arena (ssd_cpu_sink_arena_layer)
     uint64_t bytes = 0, generation = 0;
@@ -379,14 +390,20 @@ struct llama_ssd_metal_layer {
     ggml_tensor * view[3] = {};       // up, gate, down: the arena as [columns, rows, bytes / 32]
     ggml_tensor * weights = nullptr;  // F32 [1, nslots, max_rows]: each route's weight on the GPU (the resolver's)
     ggml_tensor * cpu_part = nullptr; // F32 [latent, max_rows]: what the CPU computed (zeros when the GPU has all)
+    uint64_t table_version = 0;       // the GPU lookup's table of this layer: the state it was made from
 };
 
 struct llama_ssd_metal_resolve_node {
+    ggml_ssd_gate_info gate = {};     // first: a gate's userdata starts with it (ggml-ssd-gate.h)
+    bool gated = false;               // a gate: its sources after the routes' weights are the GPU lookup's
     llama_ssd_cpu_sink_runtime * runtime = nullptr;
     llama_ssd_metal_layer * state = nullptr;
     int layer = -1;
     ssd_cpu_sink_activation activation = {};
 };
+
+// The resolver node's function (below): a gate's too, which the GPU lookup's backend calls at a stop.
+inline void llama_ssd_metal_resolve_compute(ggml_tensor * dst, int ith, int nth, void * userdata);
 
 struct llama_ssd_metal_experts {
     static constexpr int max_rows = 8;       // a decode ubatch: a token and the draft rows it verifies
@@ -401,6 +418,12 @@ struct llama_ssd_metal_experts {
     ggml_backend_buffer_t io_buffer = nullptr;
     std::vector<std::unique_ptr<llama_ssd_metal_layer>> layers; // by model layer
     std::vector<std::unique_ptr<llama_ssd_metal_resolve_node>> nodes;
+    // the GPU expert lookup (llama_ssd_metal_gate_wanted): each layer's table of the RAM cache, I32 [3, experts, layers],
+    // and the gates' usage log, I32 [usage_stride, layers] (a layer's routes logged, then their experts)
+    ggml_tensor * table = nullptr;
+    ggml_tensor * usage = nullptr;
+    int32_t table_experts = 0, table_layers = 0, usage_stride = 0;
+    uint64_t tables_made = 0, touches = 0;
     uint64_t imports = 0;                    // changes with every import: a graph built before it is not reused
     uint64_t made = 0, reimports = 0;        // layers imported, and imports dropped for a changed range
     uint64_t released = 0, prompts = 0;      // imports dropped before a prompt pass, and the prompt passes that dropped some
@@ -411,6 +434,11 @@ struct llama_ssd_metal_experts {
             std::fprintf(stderr, "[ssd_metal_experts] layers imported=%llu dropped for a changed range=%llu "
                 "released before a prompt=%llu (prompts %llu)\n", (unsigned long long) made, (unsigned long long) reimports,
                 (unsigned long long) released, (unsigned long long) prompts);
+        }
+        if (table) {
+            std::fprintf(stderr, "[ssd_metal_gate] tables made=%llu usage replayed=%llu\n",
+                (unsigned long long) tables_made, (unsigned long long) touches);
+            ggml_ssd_gate_set_fun(nullptr);
         }
         for (auto & l : layers) { if (l && l->buffer) { ggml_backend_buffer_free(l->buffer); } }
         if (io_buffer) { ggml_backend_buffer_free(io_buffer); }
@@ -435,8 +463,9 @@ struct llama_ssd_metal_experts {
             dev = nullptr; failed = true;
             return false;
         }
-        // the persistent tensors of every layer: a route's weight a slot a row, and the CPU's part, a latent a row
-        io_bytes = size_t(1) << 23;
+        // the persistent tensors of every layer: a route's weight a slot a row, and the CPU's part, a latent a row;
+        // with the GPU lookup, its table and usage log too
+        io_bytes = size_t(1) << 24;
         io_memory = nullptr;
         if (posix_memalign(&io_memory, 16384, io_bytes) != 0) { io_memory = nullptr; }
         if (io_memory) { std::memset(io_memory, 0, io_bytes); }
@@ -449,6 +478,70 @@ struct llama_ssd_metal_experts {
         std::fprintf(stderr, "[ssd_metal_experts] on: %s reads the RAM cache in place (decode ubatches up to %d rows)\n",
             ggml_backend_dev_name(dev), max_rows);
         return true;
+    }
+
+    // The GPU lookup's table and usage log, once: for every layer of the model, its experts.
+    bool gate_tensors(int32_t experts, int32_t n_layers, int nslots) {
+        if (table) { return table_experts == experts && table_layers >= n_layers && usage_stride >= 1 + nslots * max_rows; }
+        if (!init()) { return false; }
+        table_experts = experts;
+        table_layers = n_layers;
+        usage_stride = 1 + std::max(nslots, 64) * max_rows;
+        const size_t t_bytes = GGML_PAD(sizeof(int32_t) * 3 * size_t(experts) * size_t(n_layers), 256);
+        const size_t u_bytes = GGML_PAD(sizeof(int32_t) * size_t(usage_stride) * size_t(n_layers), 256);
+        if (io_used + t_bytes + u_bytes > io_bytes) { return false; }
+        table = new_tensor(GGML_TYPE_I32, 3, experts, n_layers);
+        usage = new_tensor(GGML_TYPE_I32, usage_stride, n_layers, 1);
+        char * io_base = static_cast<char *>(ggml_backend_buffer_get_base(io_buffer));
+        if (ggml_backend_tensor_alloc(io_buffer, table, io_base + io_used) != GGML_STATUS_SUCCESS ||
+                ggml_backend_tensor_alloc(io_buffer, usage, io_base + io_used + t_bytes) != GGML_STATUS_SUCCESS) {
+            table = usage = nullptr;
+            return false;
+        }
+        io_used += t_bytes + u_bytes;
+        // nothing is there until a table is made: every expert -1
+        std::fill(static_cast<int32_t *>(table->data), static_cast<int32_t *>(table->data) + 3 * size_t(experts) * size_t(n_layers), -1);
+        std::fill(static_cast<int32_t *>(usage->data), static_cast<int32_t *>(usage->data) + size_t(usage_stride) * size_t(n_layers), 0);
+        ggml_ssd_gate_set_fun(&llama_ssd_metal_resolve_compute);
+        std::fprintf(stderr, "[ssd_metal_gate] on: the GPU looks the experts up in a table of the RAM cache (%d experts, "
+            "%d layers) and stops a decode step at a layer with one not there\n", experts, n_layers);
+        return true;
+    }
+
+    // Before a decode step (the GPU idle): each imported layer's table, where its import or its slots changed.
+    void refresh_tables(llama_ssd_cpu_sink_runtime & runtime) {
+        if (!table || !runtime.sink || !runtime.device_table) { return; }
+        for (size_t id = 0; id < layers.size() && int32_t(id) < table_layers; ++id) {
+            auto & l = layers[id];
+            int32_t * rows = static_cast<int32_t *>(table->data) + size_t(id) * size_t(table_experts) * 3;
+            if (!l || !l->buffer) {
+                if (l && l->table_version) { std::fill(rows, rows + size_t(table_experts) * 3, -1); l->table_version = 0; }
+                continue;
+            }
+            ssd_cpu_sink_device device = {};
+            device.base = l->base;
+            device.bytes = l->bytes;
+            device.generation = l->generation;
+            device.align = align;
+            for (int r = 0; r < 3; ++r) { device.spare[r] = l->spare[r]; }
+            if (runtime.device_table(runtime.sink, int32_t(id), &device, rows, table_experts, &l->table_version)) {
+                ++tables_made;
+            }
+        }
+    }
+
+    // Before a decode token begins in the cache: the experts the gates found there since, counted as its hits.
+    void replay_usage(llama_ssd_cpu_sink_runtime & runtime) {
+        if (!usage || !runtime.sink || !runtime.device_touch) { return; }
+        int32_t * log = static_cast<int32_t *>(usage->data);
+        for (int32_t id = 0; id < table_layers; ++id) {
+            int32_t * row = log + size_t(id) * size_t(usage_stride);
+            const int32_t n = row[0];
+            if (n <= 0) { continue; }
+            runtime.device_touch(runtime.sink, id, row + 1, std::min(n, usage_stride - 1));
+            row[0] = 0;
+            ++touches;
+        }
     }
 
     ggml_tensor * new_tensor(ggml_type type, int64_t ne0, int64_t ne1, int64_t ne2) {
@@ -593,7 +686,9 @@ struct llama_ssd_executor_group {
         auto * m = metal_experts();
         if (!m || executors.empty()) { return 0; }
         std::lock_guard<std::mutex> lock(primary().mutex);
-        return m->refresh(primary());
+        const uint64_t imports = m->refresh(primary());
+        if (llama_ssd_metal_gate_wanted()) { m->refresh_tables(primary()); }
+        return imports;
     }
 
     void add(uint64_t epoch, const std::vector<routed_layer> & routed, const ssd::settings::snapshot & settings,
@@ -631,6 +726,11 @@ struct llama_ssd_executor_group {
     }
 
     void begin(ggml_backend_reg_t registry, uint64_t token, bool decode, llama_seq_id seq = 0) {
+        // the GPU lookup's hits since the last token, counted in the cache before the next begins
+        if (metal && !metal->failed && metal->usage && !executors.empty() && primary().sink) {
+            std::lock_guard<std::mutex> lock(primary().mutex);
+            metal->replay_usage(primary());
+        }
         for (auto & executor : executors) { executor->begin(registry, token, decode, seq); }
     }
 
@@ -923,8 +1023,9 @@ inline void llama_ssd_metal_resolve_compute(ggml_tensor * dst, int ith, int nth,
     GGML_ASSERT(ntokens >= 1 && ntokens <= llama_ssd_metal_experts::max_rows);
     GGML_ASSERT(ggml_nelements(ids) == int64_t(nslots) * ntokens && ggml_nelements(weights) == ggml_nelements(ids));
     GGML_ASSERT(ggml_nelements(input) == latent * ntokens);
-    // the next layer's predicted experts, every row's likeliest first, for the sink's prefetch (as the CPU node does)
-    if (const ggml_tensor * hint = dst->src[3]; hint && runtime.prefetch_hint) {
+    // the next layer's predicted experts, every row's likeliest first, for the sink's prefetch (as the CPU node does);
+    // a gate (the GPU lookup) has none, its later sources being the lookup's
+    if (const ggml_tensor * hint = node.gated ? nullptr : dst->src[3]; hint && runtime.prefetch_hint) {
         GGML_ASSERT(hint->type == GGML_TYPE_I32 && ggml_is_contiguous(hint) && ggml_nelements(hint) % ntokens == 0);
         const auto * predicted = static_cast<const int32_t *>(hint->data);
         const int per_row = static_cast<int>(ggml_nelements(hint) / ntokens);

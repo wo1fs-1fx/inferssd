@@ -6,6 +6,8 @@
 #import "ggml-metal-impl.h"
 #import "ggml-metal-common.h"
 #import "ggml-metal-ops.h"
+#import "ggml-ssd-gate.h"
+#import "ggml-metal.h"
 
 #import <Foundation/Foundation.h>
 
@@ -94,6 +96,17 @@ struct ggml_metal {
     // error state - set when a command buffer fails during synchronize
     // once set, graph_compute will return GGML_STATUS_FAILED until the backend is recreated
     bool has_error;
+
+    // the GPU expert lookup (ggml-ssd-gate.h): decode steps recorded once each and run again while their graph and the
+    // Metal buffers stay as they were (the least recently run goes)
+    struct {
+        uint64_t signature;
+        unsigned long long buffers;
+        uint64_t used;
+        ggml_metal_encoder_t enc;
+    } gated[4];
+    uint64_t gated_clock;
+    uint64_t gated_steps, gated_records, gated_stops, gated_runs;
 };
 
 ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
@@ -203,6 +216,18 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
 
 void ggml_metal_free(ggml_metal_t ctx) {
     GGML_LOG_INFO("%s: deallocating\n", __func__);
+
+    if (ctx->gated_steps) {
+        fprintf(stderr, "[ssd_metal_gate] steps=%llu recorded=%llu stops=%llu command_buffers=%llu\n",
+            (unsigned long long) ctx->gated_steps, (unsigned long long) ctx->gated_records,
+            (unsigned long long) ctx->gated_stops, (unsigned long long) ctx->gated_runs);
+    }
+    for (int i = 0; i < 4; ++i) {
+        if (ctx->gated[i].enc) {
+            ggml_metal_encoder_free(ctx->gated[i].enc);
+            ctx->gated[i].enc = NULL;
+        }
+    }
 
     for (int i = 0; i < GGML_METAL_MAX_COMMAND_BUFFERS; ++i) {
         if (ctx->cmd_bufs[i].obj) {
@@ -461,10 +486,145 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
     }
 }
 
+// Whether a tensor's memory is a shared Metal buffer (or a host buffer): data the CPU can read and write.
+static bool ggml_metal_tensor_is_shared(const struct ggml_tensor * t) {
+    ggml_backend_buffer_t buffer = t->view_src ? t->view_src->buffer : t->buffer;
+    if (!buffer) {
+        return false;
+    }
+    if (ggml_backend_buffer_is_host(buffer)) {
+        return true;
+    }
+    if (!ggml_backend_buffer_get_type(buffer) || !ggml_backend_buffer_get_type(buffer)->device ||
+            ggml_backend_dev_backend_reg(ggml_backend_buffer_get_type(buffer)->device) != ggml_backend_metal_reg()) {
+        return false;
+    }
+    return ggml_metal_buffer_is_shared((ggml_metal_buffer_t) buffer->context);
+}
+
+// What a recording of a graph depends on: its nodes, their memory and shapes, their sources'.
+static uint64_t ggml_metal_graph_signature(const struct ggml_cgraph * gf) {
+    uint64_t h = 1469598103934665603ull;
+#define GGML_METAL_SIG(v) do { h ^= (uint64_t) (v); h *= 1099511628211ull; } while (0)
+    GGML_METAL_SIG(gf->n_nodes);
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        const struct ggml_tensor * t = gf->nodes[i];
+        GGML_METAL_SIG((uintptr_t) t);
+        GGML_METAL_SIG(t->op);
+        GGML_METAL_SIG((uintptr_t) t->data);
+        GGML_METAL_SIG((uintptr_t) t->buffer);
+        for (int d = 0; d < GGML_MAX_DIMS; ++d) { GGML_METAL_SIG(t->ne[d]); GGML_METAL_SIG(t->nb[d]); }
+        for (int k = 0; k < GGML_MAX_OP_PARAMS / (int) sizeof(int32_t); ++k) { GGML_METAL_SIG(t->op_params[k]); }
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            const struct ggml_tensor * src = t->src[j];
+            if (!src) { continue; }
+            GGML_METAL_SIG((uintptr_t) src->data);
+            GGML_METAL_SIG((uintptr_t) src->buffer);
+            for (int d = 0; d < GGML_MAX_DIMS; ++d) { GGML_METAL_SIG(src->ne[d]); GGML_METAL_SIG(src->nb[d]); }
+        }
+    }
+#undef GGML_METAL_SIG
+    return h;
+}
+
+// A decode step with the GPU expert lookup (ggml-ssd-gate.h): the graph recorded in an ICB, cut into execution ranges at
+// its gates (once, while the graph and the Metal buffers stay as they were), and run; a gate that finds an expert not
+// in the RAM cache switches the later ranges off, so the step stops there: the gate's CPU function (the resolver)
+// resolves that layer as it would have on the CPU path, and the step goes on from the next range. Nothing runs twice.
+// Synchronous: the step has finished when this returns.
+static enum ggml_status ggml_metal_graph_compute_gated(ggml_metal_t ctx, struct ggml_cgraph * gf) {
+    if (ctx->cmd_buf_last) {
+        [ctx->cmd_buf_last waitUntilCompleted];
+        ctx->cmd_buf_last = nil;
+    }
+    const uint64_t sig = ggml_metal_graph_signature(gf);
+    const unsigned long long bufs = ggml_metal_buffers_changed();
+    int slot = -1;
+    for (int i = 0; i < 4; ++i) {
+        if (ctx->gated[i].enc && ctx->gated[i].signature == sig && ctx->gated[i].buffers == bufs) { slot = i; break; }
+    }
+    if (slot < 0) {
+        slot = 0;
+        for (int i = 1; i < 4; ++i) {
+            if (!ctx->gated[i].enc || (ctx->gated[slot].enc && ctx->gated[i].used < ctx->gated[slot].used)) { slot = i; }
+        }
+        if (ctx->gated[slot].enc) {
+            ggml_metal_encoder_free(ctx->gated[slot].enc);
+            ctx->gated[slot].enc = NULL;
+        }
+        ggml_metal_op_t op = ggml_metal_op_init(ctx->dev, NULL, gf, 0, gf->n_nodes, ctx->use_fusion, ctx->use_concurrency,
+            false, ctx->debug_graph, ctx->debug_fusion);
+        for (int idx = 0; idx < ggml_metal_op_n_nodes(op); ++idx) {
+            const int res = ggml_metal_op_encode(op, idx);
+            if (res == 0) {
+                break;
+            }
+            idx += res - 1;
+        }
+        ggml_metal_encoder_t enc = ggml_metal_op_take_encoder(op);
+        ggml_metal_op_free(op);
+        ggml_metal_encoder_end_encoding(enc);
+        ctx->gated[slot].enc = enc;
+        ctx->gated[slot].signature = sig;
+        ctx->gated[slot].buffers = ggml_metal_buffers_changed();
+        ctx->gated_records++;
+    }
+    ctx->gated[slot].used = ++ctx->gated_clock;
+    ctx->gated_steps++;
+
+    ggml_metal_encoder_t enc = ctx->gated[slot].enc;
+    id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
+    int first = 0;
+    for (;;) {
+        id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
+        ggml_metal_encoder_run(enc, cmd_buf, first);
+        [cmd_buf commit];
+        [cmd_buf waitUntilCompleted];
+        ctx->gated_runs++;
+        if (cmd_buf.status != MTLCommandBufferStatusCompleted) {
+            GGML_LOG_ERROR("%s: a gated step's command buffer failed with status %lu\n", __func__, (unsigned long) cmd_buf.status);
+            if (cmd_buf.error) {
+                GGML_LOG_ERROR("error: %s\n", [[cmd_buf.error description] UTF8String]);
+            }
+            ctx->has_error = true;
+            return GGML_STATUS_FAILED;
+        }
+        const int stop = ggml_metal_encoder_stopped(enc);
+        if (stop < 0) {
+            break;
+        }
+        const int node = ggml_metal_encoder_range_gate(enc, stop);
+        GGML_ASSERT(node >= 0 && node < gf->n_nodes && "a gated step stopped at a range no gate ends");
+        struct ggml_tensor * gate = gf->nodes[node];
+        // the resolver reads the gate's sources and writes its offsets in place: shared Metal buffers, which the CPU
+        // reads and writes at their data pointers (a Metal buffer says it is not a host buffer even when shared)
+        GGML_ASSERT(ggml_metal_tensor_is_shared(gate) && "a gate's offsets the CPU cannot write");
+        for (int j = 0; j < 3; ++j) {
+            GGML_ASSERT(gate->src[j] && ggml_metal_tensor_is_shared(gate->src[j]) && "a gate's sources the CPU cannot read");
+        }
+        struct ggml_custom_op_params p;
+        memcpy(&p, gate->op_params, sizeof(p));
+        p.fun(gate, 0, 1, p.userdata);
+        ctx->gated_stops++;
+        first = stop + 1;
+    }
+    return GGML_STATUS_SUCCESS;
+}
+
 enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph * gf) {
     if (ctx->has_error) {
         GGML_LOG_ERROR("%s: backend is in error state from a previous command buffer failure - recreate the backend to recover\n", __func__);
         return GGML_STATUS_FAILED;
+    }
+
+    if (ggml_ssd_gate_wanted()) {
+        for (int i = 0; i < gf->n_nodes; ++i) {
+            if (ggml_ssd_gate_is(gf->nodes[i])) {
+                @autoreleasepool {
+                    return ggml_metal_graph_compute_gated(ctx, gf);
+                }
+            }
+        }
     }
 
     // number of nodes encoded by the main thread (empirically determined); SSDTEST_METAL_FIRST_NODES (a local test

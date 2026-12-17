@@ -5601,6 +5601,68 @@ extern "C" bool ssd_cpu_sink_arena_layer(struct ssd_cpu_sink * sink, int32_t lay
     return false;
 }
 
+// The GPU expert lookup (ggml-ssd-gate.h): the table a gate looks a layer's experts up in (cpu-sink.h).
+extern "C" bool ssd_cpu_sink_device_table(struct ssd_cpu_sink * sink, int32_t layer,
+        const struct ssd_cpu_sink_device * device, int32_t * table, int32_t n_expert, uint64_t * version) {
+    if (!sink || !device || !table || n_expert <= 0 || !version) { return false; }
+    std::lock_guard<sink_run_mutex> serial(sink->run_mutex);
+    auto & c = sink->cache;
+    const int index = sink->index_of(layer);
+    const int ci = sink->cache_layer_of(layer);
+    // what the table follows: the device's import, and the expert each of the layer's slots holds where a run would
+    // find it (enabled, valid, no read on its way into it)
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ull; };
+    mix(uint64_t(uintptr_t(device->base))); mix(device->bytes); mix(device->generation); mix(device->align);
+    mix(uint64_t(n_expert));
+    const bool usable = index >= 0 && ci >= 0 && c.active && c.arena && c.stride && device->base && device->align &&
+        device->generation == sink->device_generation(layer);
+    mix(usable ? 1 : 0);
+    auto live = [&](const ssd::host::expert_cache::entry & e) {
+        return e.enabled && e.valid && !e.inflight && e.layer_index == size_t(ci) && e.id >= 0 && e.id < n_expert;
+    };
+    if (usable) {
+        const auto & l = c.layers[size_t(ci)];
+        for (size_t i = l.begin; i < l.begin + l.count; ++i) {
+            const auto & e = c.entries[i];
+            mix(live(e) ? uint64_t(uint32_t(e.id)) : UINT64_MAX);
+        }
+    }
+    if (h == *version) { return false; }
+    std::fill(table, table + size_t(n_expert) * 3, -1);
+    *version = h;
+    if (!usable) { return true; }
+    const ssd_expert_layer & ll = sink->layout.layers[index];
+    const ssd_expert_format & f = sink->layout.formats[ll.format];
+    const auto & l = c.layers[size_t(ci)];
+    for (size_t i = l.begin; i < l.begin + l.count; ++i) {
+        const auto & e = c.entries[i];
+        if (!live(e)) { continue; }
+        int32_t o[3] = { -1, -1, -1 };
+        bool inside = true;
+        for (int role = 0; role < 3 && inside; ++role) {
+            const ssd_expert_extent & x = ll.extents[size_t(e.id) * SSD_EXPERT_ROLES + size_t(role)];
+            const uint64_t data_offset = ssd_expert_read_of(x.offset, f.role[role].bytes).data_offset;
+            const char * at = c.data(int(i), role) + data_offset;
+            inside = at >= device->base && uint64_t(at - device->base) + f.role[role].bytes <= device->bytes &&
+                uint64_t(at - device->base) % device->align == 0 &&
+                uint64_t(at - device->base) / device->align <= uint64_t(INT32_MAX);
+            if (inside) { o[role] = int32_t(uint64_t(at - device->base) / device->align); }
+        }
+        if (inside) {
+            for (int role = 0; role < 3; ++role) { table[size_t(e.id) * 3 + size_t(role)] = o[role]; }
+        }
+    }
+    return true;
+}
+
+// The experts a gate found in the RAM cache, counted as the cache's hits (cpu-sink.h).
+extern "C" void ssd_cpu_sink_device_touch(struct ssd_cpu_sink * sink, int32_t layer, const int32_t * ids, int n) {
+    if (!sink || !ids || n <= 0) { return; }
+    std::lock_guard<sink_run_mutex> serial(sink->run_mutex);
+    sink->cache.touch(layer, ids, n);
+}
+
 extern "C" void ssd_cpu_sink_device_report(struct ssd_cpu_sink * sink) {
     if (!sink) { return; }
     const auto & d = sink->device_stats;

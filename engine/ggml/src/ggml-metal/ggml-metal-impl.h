@@ -1233,4 +1233,21 @@ typedef struct {
     int64_t  np;
 } ggml_metal_kargs_opt_step_sgd;
 
+// the GPU's expert lookup (ggml-ssd-gate.h): a decode layer's gate
+typedef struct {
+    int32_t  nslots;       // routes a row
+    int32_t  ntokens;      // rows
+    int32_t  n_expert;     // the table's rows a layer
+    int32_t  table_layer;  // the layer's place in the table and the usage log
+    int32_t  usage_stride; // the usage log's entries a layer
+    int32_t  latent;       // the CPU's part's columns
+    int32_t  range;        // this gate's execution range
+    int32_t  n_ranges;     // the ranges buffer's entries: a miss switches off range+1 .. n_ranges-1
+    uint64_t nb_in1;       // the routes' weights' strides (bytes)
+    uint64_t nb_in2;
+    uint64_t nb_w1;        // the weights the GPU uses: strides
+    uint64_t nb_w2;
+    uint64_t nb_c1;        // the CPU's part: its row stride
+} ggml_metal_kargs_ssd_gate;
+
 #endif // GGML_METAL_IMPL

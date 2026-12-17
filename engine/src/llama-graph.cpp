@@ -1667,6 +1667,10 @@ llama_expert_gating_func_type gating_op,
     if (!cpu_sink_runtime || !next_gate_inp || !cpu_sink_runtime->can_prefetch_after(il) || !(cpu_sink_prefill ? cpu_sink_prefill_hint : cpu_sink_decode)) {
         return nullptr;
     }
+    // the GPU lookup's decode steps have no prefetch (its gates do not hand hints on)
+    if (cpu_sink_decode && !cpu_sink_prefill && llama_ssd_metal_gate_wanted()) {
+        return nullptr;
+    }
     // a router that reads the stream as it is has no norm of its own
     ggml_tensor * x = next_norm ? build_norm(ffn_inp, next_norm, nullptr, LLM_NORM_RMS, il) : ffn_inp;
     ggml_tensor * logits = build_lora_mm(next_gate_inp, x);
@@ -2118,6 +2122,32 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 node->state = state;
                 node->layer = il;
                 node->activation = ssd_cpu_sink_activation { SSD_CPU_SINK_ACTIVATION_SWIGLU, 0.0f, 0.0f, 0.0f, nullptr, 0.0f };
+                // SSDTEST_METAL_GATE=1: the node is a gate the GPU runs itself, looking the experts up in the runtime's
+                // table of the RAM cache; it stops the step where one is not there and the resolver runs then
+                // (ggml-ssd-gate.h). Its sources after the routes' weights are the table, the weights the GPU uses,
+                // the CPU's part and the usage log.
+                bool gated = false;
+                if (llama_ssd_metal_gate_wanted()) {
+                    std::lock_guard<std::mutex> lock(owner->mutex);
+                    gated = il < int(hparams.n_layer) && metal->gate_tensors(int32_t(n_expert), int32_t(hparams.n_layer),
+                        int(n_expert_used));
+                }
+                ggml_tensor * offsets = nullptr;
+                if (gated) {
+                    node->gated = true;
+                    node->gate = ggml_ssd_gate_info { GGML_SSD_GATE_MAGIC, il, int32_t(n_expert), il, metal->usage_stride };
+                    ggml_tensor * gargs[] = {
+                        ggml_cont(ctx0, cur), ggml_cont(ctx0, selected_experts), ggml_cont(ctx0, weights),
+                        metal->table, state->weights, state->cpu_part, metal->usage,
+                    };
+                    cb(gargs[0], "ffn_moe_cpu_sink_in", il);
+                    cb(gargs[1], "ffn_moe_cpu_sink_ids", il);
+                    cb(gargs[2], "ffn_moe_cpu_sink_weights", il);
+                    offsets = ggml_custom_4d(ctx0, GGML_TYPE_I32, n_expert_used, n_tokens, 3, 1,
+                        gargs, 7, llama_ssd_metal_resolve_compute, GGML_N_TASKS_MAX, node.get());
+                    res->metal_resolve_nodes.emplace_back(std::move(node));
+                    cb(offsets, "ffn_moe_gate", il);
+                } else {
                 ggml_tensor * hint = cpu_sink_prefetch_hint;
                 ggml_tensor * rargs[] = {
                     ggml_cont(ctx0, cur), ggml_cont(ctx0, selected_experts), ggml_cont(ctx0, weights),
@@ -2127,11 +2157,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 cb(rargs[1], "ffn_moe_cpu_sink_ids", il);
                 cb(rargs[2], "ffn_moe_cpu_sink_weights", il);
                 // offsets: [nslots, n_tokens, role] (up, gate, down), each route's payload / 32 in the layer's import
-                ggml_tensor * offsets = ggml_custom_4d(ctx0, GGML_TYPE_I32, n_expert_used, n_tokens, 3, 1,
+                offsets = ggml_custom_4d(ctx0, GGML_TYPE_I32, n_expert_used, n_tokens, 3, 1,
                     rargs, hint ? 4 : 3, llama_ssd_metal_resolve_compute, GGML_N_TASKS_MAX, node.get());
                 res->metal_resolve_nodes.emplace_back(std::move(node));
                 cb(offsets, "ffn_moe_resolve", il);
                 ggml_backend_sched_set_tensor_backend(sched, offsets, backend_cpu);
+                }
                 ggml_tensor * id_up   = ggml_view_2d(ctx0, offsets, n_expert_used, n_tokens, offsets->nb[1], 0);
                 ggml_tensor * id_gate = ggml_view_2d(ctx0, offsets, n_expert_used, n_tokens, offsets->nb[1], offsets->nb[2]);
                 ggml_tensor * id_down = ggml_view_2d(ctx0, offsets, n_expert_used, n_tokens, offsets->nb[1], 2 * offsets->nb[2]);

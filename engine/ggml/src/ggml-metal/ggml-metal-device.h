@@ -78,6 +78,23 @@ int ggml_metal_icb_mode(void);
 ggml_metal_encoder_t ggml_metal_encoder_init(ggml_metal_cmd_buf_t cmd_buf_raw, bool concurrent);
 void ggml_metal_encoder_free(ggml_metal_encoder_t encoder);
 
+// A recording (the GPU expert lookup, ggml-ssd-gate.h): an encoder that records its dispatches in an ICB and runs none
+// until ggml_metal_encoder_run; its commands are cut into execution ranges at the gates (ggml_metal_encoder_cut), and a
+// gate that finds an expert not cached switches the later ranges off and says where it stopped (ggml_metal_encoder_stopped).
+ggml_metal_encoder_t ggml_metal_encoder_init_recording(ggml_metal_device_t dev, bool concurrent);
+bool ggml_metal_encoder_recording(ggml_metal_encoder_t encoder);
+int  ggml_metal_encoder_range(ggml_metal_encoder_t encoder);
+int  ggml_metal_encoder_n_ranges(ggml_metal_encoder_t encoder);
+int  ggml_metal_encoder_ranges_max(void);
+struct ggml_metal_buffer_id ggml_metal_encoder_ranges_id(ggml_metal_encoder_t encoder);
+struct ggml_metal_buffer_id ggml_metal_encoder_control_id(ggml_metal_encoder_t encoder);
+void ggml_metal_encoder_cut(ggml_metal_encoder_t encoder, int gate_node);
+int  ggml_metal_encoder_range_gate(ggml_metal_encoder_t encoder, int r);
+void ggml_metal_encoder_run(ggml_metal_encoder_t encoder, ggml_metal_cmd_buf_t cmd_buf_raw, int first);
+int  ggml_metal_encoder_stopped(ggml_metal_encoder_t encoder);
+// Changes whenever a Metal buffer is made, freed or rewrapped: a recording made before may bind memory no longer there.
+unsigned long long ggml_metal_buffers_changed(void);
+
 void ggml_metal_encoder_debug_group_push(ggml_metal_encoder_t encoder, const char * name);
 void ggml_metal_encoder_debug_group_pop (ggml_metal_encoder_t encoder);
 
@@ -115,6 +132,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_cpy      
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_pool_1d           (ggml_metal_library_t lib, const struct ggml_tensor * op, enum ggml_op_pool op_pool);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_pool_2d           (ggml_metal_library_t lib, const struct ggml_tensor * op, enum ggml_op_pool op_pool);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_get_rows          (ggml_metal_library_t lib, enum ggml_type tsrc);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssd_gate          (ggml_metal_library_t lib);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_set_rows          (ggml_metal_library_t lib, enum ggml_type tidx, enum ggml_type tdst);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_diag              (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_repeat            (ggml_metal_library_t lib, enum ggml_type tsrc);

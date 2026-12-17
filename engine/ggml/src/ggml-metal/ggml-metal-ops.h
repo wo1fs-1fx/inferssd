@@ -26,9 +26,14 @@ int ggml_metal_op_n_nodes(ggml_metal_op_t ctx);
 
 int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx);
 
+// the recording's encoder (an op made without a command buffer), which the op then neither ends nor frees
+ggml_metal_encoder_t ggml_metal_op_take_encoder(ggml_metal_op_t ctx);
+
 //
 // available ops:
 //
+
+int ggml_metal_op_ssd_gate(ggml_metal_op_t ctx, int idx);
 
 // tokens per expert
 size_t ggml_metal_op_mul_mat_id_extra_tpe(const struct ggml_tensor * op);

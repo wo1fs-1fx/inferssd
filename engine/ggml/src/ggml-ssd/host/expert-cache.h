@@ -1293,6 +1293,50 @@ struct expert_cache {
             }
         }
     }
+    // The experts a device found in the RAM cache itself (the GPU expert lookup's usage log): counted as a run's hits
+    // are (the token's selection counts once a layer, the window kept, the entries touched), so the policy keeps them.
+    void touch(int32_t layer_id, const int32_t * ids, int n) {
+        if (!active || !arena) { return; }
+        const auto found = std::find_if(layers.begin(), layers.end(), [&](const layer & l) { return l.id == layer_id; });
+        if (found == layers.end() || !found->count) { return; }
+        layer & l = *found;
+        const size_t layer_index = size_t(found - layers.begin());
+        std::vector<int32_t> distinct;
+        distinct.reserve(size_t(std::max(n, 0)));
+        for (int k = 0; k < n; ++k) {
+            if (ids[k] >= 0 && std::find(distinct.begin(), distinct.end(), ids[k]) == distinct.end()) {
+                distinct.push_back(ids[k]);
+            }
+        }
+        const bool repeat = l.seen && l.token == token;
+        l.seen = true; l.token = token;
+        try {
+            if (!repeat && policy == count_decay2) {
+                const double factor = std::exp2(-double(age_steps - l.count_step) / 2.0);
+                for (auto & item : l.count_frequency) { item.second *= factor; }
+                l.count_step = age_steps;
+                for (int32_t id : distinct) { l.count_frequency[id] += 1.0; }
+            }
+            if (!repeat && (policy == lfu || policy == decay)) {
+                for (int32_t id : distinct) {
+                    auto & frequency = l.frequency[id];
+                    if (frequency != UINT64_MAX) { ++frequency; }
+                }
+            }
+        } catch (const std::bad_alloc &) {
+            return; // counts are advice: without room for one, the policy goes on without it
+        }
+        for (int32_t id : distinct) {
+            for (size_t i = l.begin; i < l.begin + l.count; ++i) {
+                auto & e = entries[i];
+                if (e.enabled && e.valid && e.layer_index == layer_index && e.id == id) {
+                    e.last_touch = ++clock;
+                    if (e.prefetched) { e.prefetched = false; ++prefetch_hits; }
+                    break;
+                }
+            }
+        }
+    }
     bool holds(int32_t layer_id, int32_t expert) const {
         if (!active || !arena) { return false; }
         const auto found = std::find_if(layers.begin(), layers.end(), [&](const layer & l) { return l.id == layer_id; });
