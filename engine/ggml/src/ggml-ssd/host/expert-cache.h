@@ -665,11 +665,16 @@ struct expert_cache {
             stats.shrink_us = add(stats.shrink_us, ggml_time_us() - started);
             char moves[48] = {};
             if (compact) { std::snprintf(moves, sizeof(moves), " moved=%zu", moved); }
+            const auto held = ledger.state();
             std::fprintf(stderr,
-                    "[ssd_cpu_sink_cache] cache_shrink=1 reason=%s target_slots=%zu before_slots=%zu after_slots=%zu released_bytes=%llu valid_bytes=%llu%s\n",
+                    "[ssd_cpu_sink_cache] cache_shrink=1 reason=%s target_slots=%zu before_slots=%zu after_slots=%zu released_bytes=%llu valid_bytes=%llu%s"
+                    " available=%llu floor=%llu system_shortage=%llu cgroup_shortage=%llu prefill_pages=%llu all_prefill_pages=%llu\n",
                     reason, target, before, after,
                     (unsigned long long) (stats.released_bytes - released_before),
-                    (unsigned long long) stats.valid_bytes, moves);
+                    (unsigned long long) stats.valid_bytes, moves,
+                    (unsigned long long) last_room.available, (unsigned long long) last_room.floor,
+                    (unsigned long long) last_room.system_shortage, (unsigned long long) last_room.cgroup_shortage,
+                    (unsigned long long) held.prefill_pages, (unsigned long long) held.all_prefill_pages);
         }
         return after;
     }
@@ -735,10 +740,17 @@ struct expert_cache {
         for (auto & e : entries) { e.protected_now = false; }
         current.cache_hits = current.cache_new_slot_bytes = 0;
         ++stats.pressure_stops;
+        // with the room it was refused by: the system term's available memory and floor, its shortage, the envelope's,
+        // and the prefills' pages held in the terms (this cache's and every client's)
+        const auto held = ledger.state();
         std::fprintf(stderr,
-                "[ssd_cpu_sink_cache] admission_rejected=1 reason=%s term=%s mapping_retained=1 reserve_bytes=%llu extra_bytes=%llu enabled_slots=%zu\n",
-                reason, binding_term(last_room), (unsigned long long) ledger.state().reserve,
-                (unsigned long long) stats.last_guard_extra_bytes, enabled_slots());
+                "[ssd_cpu_sink_cache] admission_rejected=1 reason=%s term=%s mapping_retained=1 reserve_bytes=%llu extra_bytes=%llu enabled_slots=%zu"
+                " available=%llu floor=%llu system_shortage=%llu cgroup_shortage=%llu prefill_pages=%llu all_prefill_pages=%llu\n",
+                reason, binding_term(last_room), (unsigned long long) held.reserve,
+                (unsigned long long) stats.last_guard_extra_bytes, enabled_slots(),
+                (unsigned long long) last_room.available, (unsigned long long) last_room.floor,
+                (unsigned long long) last_room.system_shortage, (unsigned long long) last_room.cgroup_shortage,
+                (unsigned long long) held.prefill_pages, (unsigned long long) held.all_prefill_pages);
     }
     // A role by its file, its first byte and its bytes (the expert layout's), whatever its read.
     static source_key key(const ssd_cpu_sink_source & s) {
