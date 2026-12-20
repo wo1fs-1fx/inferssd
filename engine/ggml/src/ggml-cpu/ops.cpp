@@ -5180,6 +5180,11 @@ void ggml_compute_forward_cont(
 // ggml_compute_forward_get_rows
 
 static inline void ggml_get_rows_thread_range(int64_t nr, int ith, int nth, int64_t * ir0, int64_t * ir1) {
+    nth = MIN(nth, GGML_GET_ROWS_MAX_THREADS);
+    if (ith >= nth) { // a thread another node of the graph runs on
+        *ir0 = *ir1 = nr;
+        return;
+    }
     const int64_t q = nr / nth;
     const int64_t r = nr % nth;
     *ir0 = q * ith + MIN((int64_t) ith, r);

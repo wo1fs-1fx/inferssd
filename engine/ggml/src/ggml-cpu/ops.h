@@ -23,6 +23,15 @@ static const size_t CACHE_LINE_SIZE_F32 = CACHE_LINE_SIZE/sizeof(float);
 // Work buffer size for im2col operations in CONV2D
 #define GGML_IM2COL_WORK_SIZE (16 * 1024 * 1024)
 
+// The most threads that gather rows. The rows may come in through the page faults of a mapped file, which macOS serves
+// under locks that more threads only contend for: an M3 Ultra (24 performance and 8 efficiency cores) reads 128,000 pages
+// a second from 16 threads, 40,000 from 24 and 20,000 from 32.
+#if defined(__APPLE__)
+#define GGML_GET_ROWS_MAX_THREADS 16
+#else
+#define GGML_GET_ROWS_MAX_THREADS GGML_MAX_N_THREADS
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif

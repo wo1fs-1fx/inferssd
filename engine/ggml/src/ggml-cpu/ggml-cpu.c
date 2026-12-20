@@ -2584,7 +2584,7 @@ static struct ggml_node_plan ggml_plan_node(const struct ggml_tensor * node, int
                 const int64_t n_bytes = ggml_nbytes(node);
                 const int64_t min_bytes_per_task = 64 * 1024;
                 if (n_threads > 1 && nr >= 2 && n_bytes >= 2 * min_bytes_per_task) {
-                    const int64_t tasks = MIN(nr, n_bytes / min_bytes_per_task);
+                    const int64_t tasks = MIN(MIN(nr, n_bytes / min_bytes_per_task), GGML_GET_ROWS_MAX_THREADS);
                     plan.n_tasks = (int) MIN((int64_t) n_threads, tasks);
                 } else if (n_threads > 1 && node->type == GGML_TYPE_F32 && node->src[0]->type == GGML_TYPE_F32 &&
                            node->ne[0] >= 4096 && node->nb[0] == sizeof(float) && n_bytes >= 2 * min_bytes_per_task) {

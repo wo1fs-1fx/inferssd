@@ -7,6 +7,8 @@
 //    wave boundaries, and stays bounded by the 4 MiB per-tensor / 8 MiB total caps.
 // 3. ggml_mem_ranges_check treats [p0, p1) as half-open so contiguous adjacent ranges
 //    ([0, 100) and [100, 200)) and empty ranges do not trigger phantom overlap barriers.
+// 4. A large GET_ROWS runs on every thread, and on macOS on at most 16: its rows may come from a mapped file, whose
+//    page faults more threads only contend for.
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -670,6 +672,49 @@ bool test_cpu_multithread_cancel_and_reuse() {
     return ok;
 }
 
+bool test_get_rows_threads() {
+    ggml_init_params params{ 8 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(params);
+    if (!require(ctx != nullptr, "ggml_init for GET_ROWS threads test")) {
+        return false;
+    }
+    ggml_tensor * table = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 256, 65536);
+    ggml_tensor * rows  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 16384);
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, ggml_get_rows(ctx, table, rows));
+#if defined(__APPLE__)
+    const int most = 16;
+#else
+    const int most = 32;
+#endif
+    bool ok = require(ggml_graph_plan(gf, 32, nullptr).n_threads == most, "GET_ROWS takes 32 threads, or 16 on macOS");
+    ok = require(ggml_graph_plan(gf, 8, nullptr).n_threads == 8, "GET_ROWS takes all of 8 threads") && ok;
+    ggml_free(ctx);
+
+    // beside a node that takes all 32 threads every row still arrives
+    params = { size_t(64) << 20, nullptr, false };
+    ctx = ggml_init(params);
+    if (!require(ctx != nullptr, "ggml_init for GET_ROWS beside another node")) {
+        return false;
+    }
+    table = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 4096);
+    rows  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 16384);
+    for (int64_t i = 0; i < ggml_nelements(table); ++i) { static_cast<float *>(table->data)[i] = float(i); }
+    for (int32_t i = 0; i < 16384; ++i) { static_cast<int32_t *>(rows->data)[i] = (i * 1021) % 4096; }
+    gf = ggml_new_graph(ctx);
+    ggml_tensor * out = ggml_get_rows(ctx, table, rows);
+    ggml_build_forward_expand(gf, ggml_mul_mat(ctx, ggml_view_2d(ctx, table, 256, 64, table->nb[1], 0), out));
+    ok = require(ggml_graph_plan(gf, 32, nullptr).n_threads == 32, "the other node takes 32 threads") && ok;
+    ok = require(ggml_graph_compute_with_ctx(ctx, gf, 32) == GGML_STATUS_SUCCESS, "GET_ROWS beside another node runs") && ok;
+    for (int64_t i = 0; ok && i < 16384; ++i) {
+        ok = require(std::memcmp(static_cast<const char *>(out->data) + i * out->nb[1],
+            static_cast<const char *>(table->data) + (i * 1021) % 4096 * table->nb[1], table->nb[1]) == 0,
+            "GET_ROWS beside another node gathers every row");
+    }
+    ggml_free(ctx);
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -690,6 +735,10 @@ int main() {
     const bool ok_ranges = test_metal_mem_ranges_half_open();
     std::printf("  metal_mem_ranges_half_open: %s\n", ok_ranges ? "OK" : "FAIL");
     ok = ok && ok_ranges;
+
+    const bool ok_rows = test_get_rows_threads();
+    std::printf("  get_rows_threads: %s\n", ok_rows ? "OK" : "FAIL");
+    ok = ok && ok_rows;
 
     std::printf("ggml_concurrency: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
