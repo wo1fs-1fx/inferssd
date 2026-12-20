@@ -128,7 +128,7 @@ def e2e_context_for(explicit=None):
 def check_prefill_ubatch_fallback(prefill_graphs):
     """Return ssd.prefill.graph entries where a multi-token prefill collapsed to ubatch<=1.
 
-    Explicit refit fallbacks emit configured_max=0 (engine/src/llama-context.cpp) and may report a
+    Refit fallbacks and passes sized by the RAM cache emit configured_max=0 (engine/src/llama-context.cpp) and may report a
     trailing batch smaller than 256 tokens; any requested_tokens > 1 with selected_ubatch <= 1 is
     flagged, while legitimate single-token requests (requested_tokens <= 1) are retained.
     """

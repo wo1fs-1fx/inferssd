@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -86,6 +87,7 @@ struct llama_ssd_cpu_sink_runtime {
     uint64_t read_errors = 0;
     uint64_t fallback_count = 0;
     double total_us = 0.0;
+    double wait_us = 0.0;
     const uint64_t epoch;
     uint64_t cache_budget = 0;
     uint64_t vram_budget = 0;
@@ -224,6 +226,14 @@ struct llama_ssd_cpu_sink_runtime {
         ssd_cpu_sink_cache_stats stats = {};
         cache_get_stats(sink, &stats);
         return stats.committed_bytes;
+    }
+
+    double drive_bytes_per_us() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!sink || !cache_get_stats) { return 0; }
+        ssd_cpu_sink_cache_stats stats = {};
+        cache_get_stats(sink, &stats);
+        return stats.drive_bytes_per_us;
     }
 
     uint64_t tier_device_bytes() {
@@ -589,6 +599,16 @@ struct llama_ssd_executor_group {
         return us;
     }
 
+    // what of it they waited for the drive
+    double wait_us() const {
+        double us = 0.0;
+        for (const auto & executor : executors) {
+            std::lock_guard<std::mutex> lock(executor->mutex);
+            us += executor->wait_us;
+        }
+        return us;
+    }
+
     void begin(ggml_backend_reg_t registry, uint64_t token, bool decode, llama_seq_id seq = 0) {
         for (auto & executor : executors) { executor->begin(registry, token, decode, seq); }
     }
@@ -667,6 +687,30 @@ struct llama_ssd_executor_group {
             if (executor) { total += executor->cache_committed_bytes(); }
         }
         return total;
+    }
+
+    // the routed experts' bytes, of the layers `of` holds for
+    uint64_t expert_bytes(const std::function<bool(int)> & of) const {
+        uint64_t total = 0;
+        for (const auto & executor : executors) {
+            const ssd_expert_layout & experts = *executor->layout.abi();
+            for (int i = 0; i < experts.n_layers; ++i) {
+                if (!of(experts.layers[i].id)) { continue; }
+                for (const auto & role : experts.formats[experts.layers[i].format].role) {
+                    total += role.bytes * uint64_t(experts.experts);
+                }
+            }
+        }
+        return total;
+    }
+
+    // the rate of the drive the model is on, as the executors measured it; 0 when none has
+    double drive_bytes_per_us() const {
+        double rate = 0;
+        for (const auto & executor : executors) {
+            if (executor) { rate = std::max(rate, executor->drive_bytes_per_us()); }
+        }
+        return rate;
     }
 
     uint64_t tier_device_bytes_for(const ssd::runtime_services * target) const {
@@ -930,6 +974,7 @@ inline void llama_ssd_cpu_sink_compute(ggml_tensor * dst, int ith, int nth, void
     runtime.read_errors += stats.read_errors;
     runtime.fallback_count += stats.fallback_count;
     runtime.total_us += stats.total_us;
+    runtime.wait_us += stats.wait_io_us;
     if (node.prefill && runtime.services.events) {
         const auto published = runtime.services.events->event("ssd.prefill.layer",
             "{\"layer\":" + std::to_string(node.layer) + ",\"n_tokens\":" + std::to_string(ntokens) +

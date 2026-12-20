@@ -905,6 +905,9 @@ struct llama_model {
     bool load_tensors(llama_model_loader & ml); // returns false if cancelled by progress_callback
 
     void drop_expert_mmap_pages_after_prompt() const;
+    // On macOS, takes the rows a prompt pass read of the Engram tables out of the file cache. They are gigabytes, which the
+    // kernel counts as available, but it compresses the experts' RAM cache while it takes them.
+    void drop_engram_pages_after_pass() const;
 
     // whether a weight's bytes are the model's file mapping (mmap): reading them brings file pages into the page cache
     bool file_mapped(const ggml_tensor * t) const;

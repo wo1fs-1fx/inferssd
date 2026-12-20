@@ -4904,8 +4904,12 @@ static void lookahead_tests(fixture_inputs & inputs, int threads, int depth) {
         layer(prefill.get(), meta1, x, a1);
         const int32_t expert = 3;
         const float one = 1.0f;
+        require(cache_snapshot(sink.get()).drive_bytes_per_us == 1e6, "the drive's rate is not the profile's before a decode");
+        ssd_cpu_sink_stats decoded = {};
         require(ssd_cpu_sink_run_activation(sink.get(), meta1.layer, single.data(),
-            &expert, &one, 1, &swiglu, single_out.data(), nullptr, error, sizeof(error)), error);
+            &expert, &one, 1, &swiglu, single_out.data(), &decoded, error, sizeof(error)), error);
+        const double drive = cache_snapshot(sink.get()).drive_bytes_per_us;
+        require(decoded.read_bytes && drive > 0 && drive != 1e6, "the drive's rate is not its reads' after a decode");
         layer(prefill.get(), meta2, a1, a2);
         require(same_bits(a1, y1) && same_bits(a2, y2), "a decode run between two layers changed the pass's output");
         // destroyed while layer 2's read-ahead may read: the sink stops it and waits for its reads

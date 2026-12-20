@@ -1813,6 +1813,7 @@ bool test_prefill_pass_kv(const std::filesystem::path & model_path, const llama_
 }
 
 bool test_cpu_fallback_guard_survives_kv_q8(const std::filesystem::path & moe_path, const llama_ssd_options * opts);
+bool test_prompt_passes_leave_ram_cache(const std::filesystem::path & moe_path, const llama_ssd_options * opts);
 
 bool test_ssd_moe_admission(const std::filesystem::path & directory) {
     const auto moe_path = directory / "tiny-moe-refit.gguf";
@@ -1926,14 +1927,16 @@ bool test_ssd_moe_admission(const std::filesystem::path & directory) {
     const std::string expert_src = "[\"" + escaped + "\"]";
     const llama_ssd_override ovs[] = {
         { "expert.source", expert_src.c_str() },
+        { "place.costs", "drive_gbps=10" }, // a machine profile's drive, for the passes of a long prompt
     };
     char err[256] = {};
     std::unique_ptr<llama_ssd_options, decltype(&llama_ssd_options_free)> opts(
-        llama_ssd_options_create(nullptr, ovs, 1, nullptr, err, sizeof(err)),
+        llama_ssd_options_create(nullptr, ovs, 2, nullptr, err, sizeof(err)),
         llama_ssd_options_free);
-    if (!require(bool(opts), "SSD options with expert source created")) { return false; }
+    if (!require(bool(opts), err)) { return false; }
     const bool pass_kv = test_prefill_pass_kv(moe_path, opts.get());
-    return test_cpu_fallback_guard_survives_kv_q8(moe_path, opts.get()) && pass_kv;
+    const bool ram_cache = test_prompt_passes_leave_ram_cache(moe_path, opts.get());
+    return test_cpu_fallback_guard_survives_kv_q8(moe_path, opts.get()) && pass_kv && ram_cache;
 }
 
 // Test 9: Regression for report c45b7fc3 (Root Cause B):
@@ -2046,6 +2049,106 @@ bool test_cpu_fallback_guard_survives_kv_q8(const std::filesystem::path & moe_pa
     ok = require(llama_memory_seq_pos_max(llama_get_memory(ctx.get()), 0) == prefix + append - 1 &&
                 llama_perf_context(ctx.get()).n_p_eval == baseline + append,
                 "split retries must publish and count the 32 appended rows once") && ok;
+    return ok;
+}
+
+// On a Mac a long prompt goes in equal passes beside the experts' RAM cache, each a batch of its own up to where the
+// caller's rows end (a prefix it saves). One not much longer than such a pass goes whole, as does any on another GPU or
+// from a caller without batches.
+bool test_prompt_passes_leave_ram_cache(const std::filesystem::path & moe_path, const llama_ssd_options * opts) {
+    fake_fit_gpu igpu("MTLFake", GGML_BACKEND_DEVICE_TYPE_IGPU, size_t(4) << 30, size_t(8) << 30);
+    // its own name: the loader tells buffer types apart by it, and the weights belong on this device
+    igpu.buft.iface.get_name = [](ggml_backend_buffer_type_t) { return "MTLFake"; };
+    llama_model_params mp = llama_model_default_params();
+    ggml_backend_dev_t devs[2] = { &igpu.device, nullptr };
+    mp.devices      = devs;
+    mp.n_gpu_layers = 999;
+    llama_model_ptr model(llama_model_load_from_file(moe_path.string().c_str(), mp));
+    if (!require(bool(model), "prompt passes: load the tiny moe model")) { return false; }
+
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx           = 0;
+    cp.n_batch         = cp.n_ubatch = 32768;
+    cp.type_k          = cp.type_v = GGML_TYPE_F16;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    cp.n_threads       = cp.n_threads_batch = 4;
+    cp.ssd_options     = opts;
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+    if (!require(bool(ctx), "prompt passes: create the context")) { return false; }
+    auto * mem = ctx->get_memory();
+    auto * kv  = dynamic_cast<llama_kv_cache *>(mem);
+    if (!kv) {
+        if (auto * hyb = dynamic_cast<llama_memory_hybrid *>(mem)) { kv = hyb->get_mem_attn(); }
+    }
+    if (!require(kv != nullptr && kv->get_can_dynamic_q8(), "prompt passes: dynamic Q8 KV armed")) { return false; }
+
+    std::vector<llama_token> tokens(size_t(1) << 15, 1);
+    // the pass a prompt's rows from `at` up to `end` begin with
+    const auto admit = [&](uint32_t prompt, uint32_t at, uint32_t end) {
+        return llama_ssd_prefill_begin_batch(ctx.get(), prompt, prompt - at, end - at);
+    };
+    const auto decode = [&](uint32_t at, uint32_t count) {
+        auto batch = llama_batch_get_one(tokens.data() + at, int32_t(count));
+        std::vector<llama_pos> positions(count);
+        std::iota(positions.begin(), positions.end(), llama_pos(at));
+        batch.pos = positions.data();
+        return llama_decode(ctx.get(), batch);
+    };
+    const auto finish = [&] {
+        const bool ended = llama_ssd_prefill_phase(ctx.get(), false, 0, 0);
+        llama_memory_seq_rm(mem, 0, -1, -1);
+        return ended;
+    };
+    const auto & share = ctx->prefill_cache_share();
+    bool ok = require(admit(16, 0, 16) == 16 && decode(0, 16) == 0 && finish(),
+        "prompt passes: a short prompt, which fills the RAM cache");
+
+    // Beside a cache this small a pass has at most 8192 tokens, a twentieth less to leave room: two equal ones here.
+    constexpr uint32_t prompt = 14000, pass = 7040;
+    ok = require(admit(prompt, 0, prompt) == pass, "prompt passes: the first of two") && ok;
+    ok = require(share.cache_bytes > 0 && share.read_bytes == 0, "prompt passes: every expert is in the cache") && ok;
+    ok = require(share.token_us == 0, "prompt passes: a short pass must not time the long ones") && ok;
+    ok = require(!mem->cells_short(pass) && mem->cells_short(prompt), "prompt passes: cells for the pass alone") && ok;
+    const double stand_in = share.graph_token_bytes;
+    ok = require(decode(0, pass) == 0, "prompt passes: run the first") && ok;
+    double graph = 0;
+    for (int i = 0; i < ggml_backend_sched_get_n_backends(ctx->get_sched()); ++i) {
+        graph += double(ggml_backend_sched_get_buffer_size(ctx->get_sched(), ggml_backend_sched_get_backend(ctx->get_sched(), i)));
+    }
+    ok = require(std::fabs(share.graph_token_bytes * pass / graph - 1) < 0.01, "prompt passes: a long pass must price the next") && ok;
+    ok = require(std::fabs(stand_in * pass / graph - 1) < 0.01, "prompt passes: before one, a stand-in must price them alike") && ok;
+    ok = require(share.token_us > 0, "prompt passes: a long pass must time the next prompt's") && ok;
+    ok = require(admit(prompt, pass, prompt) == prompt - pass && decode(pass, prompt - pass) == 0, "prompt passes: the second") && ok;
+    ok = require(kv->get_n_layers_quantized() == 0, "prompt passes: they must not compress the KV") && ok;
+    ok = require(finish(), "prompt passes: end the prompt") && ok;
+
+    ok = require(admit(10000, 0, 10000) == 10000 && finish(), "prompt passes: one little longer than a pass must go whole") && ok;
+
+    // a prefix of 13000 tokens the caller saves, and 14000 more
+    constexpr uint32_t prefix = 13000, whole = prefix + prompt;
+    ok = require(admit(whole, 0, prefix) == 6528, "prompt passes: the prefix in equal passes of its own") && ok;
+    ok = require(admit(whole, 6528, prefix) == prefix - 6528, "prompt passes: the prefix's last pass must end where it does") && ok;
+    ok = require(admit(whole, prefix, whole) == pass && admit(whole, prefix + pass, whole) == prompt - pass,
+        "prompt passes: the rows past the prefix in equal passes") && ok;
+    ok = require(finish() && admit(whole, 0, 12000) == 12000 && finish(), "prompt passes: a short prefix must go whole") && ok;
+    // four passes, though the rows of the last two would go in one by themselves
+    ok = require(admit(24600, 0, 24600) == 6208 && admit(24600, 6208, 24600) == 6208 && admit(24600, 12416, 24600) == 6208 &&
+            admit(24600, 18624, 24600) == 5976 && finish(), "prompt passes: equal ones to the end") && ok;
+
+    // a pass whose graph is refused all the same gets shorter, and the rest of the prompt keeps to that
+    ok = require(admit(prompt, 0, prompt) == pass, "prompt passes: before a refusal") && ok;
+    igpu.max_mul_mat_tokens = 4096;
+    const int rc = decode(0, pass);
+    const uint32_t fitted = llama_n_ubatch(ctx.get());
+    ok = require(rc == 1 && fitted > 0 && fitted <= 4096 && decode(0, fitted) == 0 && admit(prompt, fitted, prompt) == fitted,
+        "prompt passes: a refused one must be split") && ok;
+    igpu.max_mul_mat_tokens = 0;
+    ok = require(finish(), "prompt passes: end the refused prompt") && ok;
+
+    ok = require(llama_ssd_prefill_phase(ctx.get(), true, prompt, prompt) && llama_n_ubatch(ctx.get()) == prompt && finish(),
+        "prompt passes: a caller without batches keeps one pass") && ok;
+    igpu.name = "VulkanFake";
+    ok = require(admit(prompt, 0, prompt) == prompt && finish(), "prompt passes: another GPU keeps one pass") && ok;
     return ok;
 }
 

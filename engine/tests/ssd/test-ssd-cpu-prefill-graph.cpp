@@ -235,6 +235,10 @@ static void grovemoe_chexps_separation_case(ggml_backend_t cpu, uint32_t group_e
     runtime.add(1, { { 0, { up, gate, down } } }, configured.value, services, unread);
     require(runtime.matches_layer_tensor(0, up) && !runtime.matches_layer_tensor(0, ch_up),
         "executor group tensor identity guard failed for grovemoe chexps");
+    runtime.add(2, { { 3, { up, gate, down } } }, configured.value, services, unread);
+    const uint64_t layer_bytes = ggml_nbytes(up) + ggml_nbytes(gate) + ggml_nbytes(down);
+    require(runtime.expert_bytes([](int) { return true; }) == 2 * layer_bytes &&
+        runtime.expert_bytes([](int il) { return il < 3; }) == layer_bytes, "executor group counted its layers' experts wrong");
 
     llm_graph_result result(2048);
     ggml_backend_t backends[] = { cpu };
@@ -314,6 +318,8 @@ static void metis16_looped_latent_case(ggml_backend_t cpu) {
     llama_ssd_executor_group runtime;
     runtime.layer_map = { 0, 0 };
     runtime.add(1, { { 0, { nullptr, nullptr, down }, false, gate_up } }, configured.value, services, unread);
+    require(runtime.expert_bytes([](int) { return true; }) == ggml_nbytes(gate_up) + ggml_nbytes(down),
+        "executor group counted merged gate and up experts wrong");
 
     llm_graph_result result(2048);
     ggml_backend_t backends[] = { cpu };

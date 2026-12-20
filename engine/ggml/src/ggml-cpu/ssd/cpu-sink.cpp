@@ -5939,6 +5939,8 @@ extern "C" void ssd_cpu_sink_cache_get_stats(struct ssd_cpu_sink * sink, ssd_cpu
     if (!sink) { return; }
     std::lock_guard<sink_run_mutex> serial(sink->run_mutex);
     *stats = sink->cache.stats;
+    const double drive_us_per_mb = sink->place_table(1).drive_us_per_mb;
+    stats->drive_bytes_per_us = drive_us_per_mb > 0 ? 1e6 / drive_us_per_mb : 0;
 }
 
 // The unconfigured C compatibility API has no L3 registration to borrow.

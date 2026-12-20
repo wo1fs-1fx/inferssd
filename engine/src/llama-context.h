@@ -62,6 +62,38 @@ constexpr uint32_t LLAMA_PREFILL_RESIDENT_UBATCH_CAP = 2048;
 // prefill_refit() and may evict tail homed expert layers to fit.
 constexpr uint32_t LLAMA_PREFILL_REFIT_HOMES_FLOOR = 512;
 
+// On a Mac the graph of a prompt pass takes its bytes from the memory the experts' RAM cache lives in. A pass reads each
+// expert it routes to once, most of them ahead, while it computes: it has to be long enough for the drive to keep up, and
+// no longer. One long enough to empty the cache also reads what the cache held, and so do the prompt's next pass and the
+// reply. So a pass has at most the largest of these numbers of tokens:
+// - those whose graph takes a quarter of the cache (1 / LLAMA_PREFILL_CACHE_SHARE); the pass's CPU workspace, a sixth to a
+//   third as much, comes on top;
+// - those that take twice the time the drive needs for the pass's reads: for a model far larger than the cache, or on a
+//   slow drive, where one pass may be best;
+// - LLAMA_PREFILL_CACHE_FLOOR: in shorter passes, what each costs by itself outweighs what it saves.
+// Half as many more still go in one pass, since a second would cost more than it saves; nor do equal passes get shorter until
+// what the first ones measured makes them that much too long.
+constexpr uint32_t LLAMA_PREFILL_CACHE_SHARE = 4;
+constexpr uint32_t LLAMA_PREFILL_CACHE_FLOOR = 8192;
+// The graph bytes a pass computes in a microsecond, which stands in for the time of a pass before the first long one. On
+// an M3 Ultra: 240 for Qwen3.8 Flash Next, 310 for DeepSeek V4.1 Flash, 540 for Qwen4 35B. On a slower GPU the first long
+// prompt goes in longer passes than it needs, on a faster one in passes the drive may not keep up with.
+constexpr double LLAMA_PREFILL_GRAPH_BYTES_PER_US = 350.0;
+
+// What sizes a prompt's passes beside the experts' RAM cache.
+struct llama_prefill_cache_share {
+    uint64_t cache_bytes        = 0; // the cache as the prompt found it; 0: none to leave in place
+    uint64_t read_bytes         = 0; // the experts neither in it nor on the GPU then
+    double   drive_bytes_per_us = 0; // the rate of the drive they are on
+    double   graph_token_bytes  = 0; // what the newest long pass's graph took a token; 0: not known
+    double   token_us           = 0; // that pass's time a token beside its waits for experts; 0: none timed yet
+};
+
+// The pass for `rows` prompt tokens in a row: all of them, or the size of equal passes. Where `previous` tokens in the
+// pass before began the same equal passes (0: none did), this one has as many while it may.
+uint32_t llama_prefill_pass_beside_cache(const llama_prefill_cache_share & share, uint32_t rows, uint32_t previous,
+    uint32_t granularity);
+
 // The ubatch of a request's prefill graph when a graph of the request's own size, target, does not fit (graphs sized
 // to the request).  Every pass of a smaller ubatch reads its layers' experts again, so the search takes the largest
 // size that fits: binary, in steps of the granularity, at least 256 tokens and at most half the target, and ending
@@ -170,6 +202,8 @@ struct llama_context {
     bool ssd_preload();
     // the wall time the CPU expert sink's calls took, in microseconds (llama_ssd_sink_time_us)
     double ssd_sink_time_us() const;
+    // what sizes a prompt's passes beside the experts' RAM cache
+    const llama_prefill_cache_share & prefill_cache_share() const { return cpu_prefill_share; }
     // snapshot of deferred routed-expert GPU homing state (llama_ssd_homes_status_get)
     bool ssd_homes_status(llama_ssd_homes_status & out) const;
     // release idle retained compute buffers or elastic GPU-resident layers (llama_ssd_reclaim_device_homes)
@@ -546,6 +580,8 @@ private:
     bool decode_gpu_nodes_valid = false;
     void clear_decode_gpu_nodes();
     void record_decode_gpu_nodes(ggml_cgraph * graph);
+    void place_stand_in_graph(uint32_t n_tokens, uint32_t n_seqs, const llama_memory_context_i * mctx,
+        const std::function<void(ggml_cgraph *, const std::vector<size_t> &)> & placed);
     void refresh_decode_gpu_nodes(uint32_t n_seqs, const llama_memory_context_i * mctx);
     // A prefill phase's graph not yet reserved: its first ubatch reserves it (process_ubatch), over this horizon, for
     // a prompt of this many tokens.
@@ -554,6 +590,14 @@ private:
     std::optional<uint32_t> prefill_batch_prefix; // splittable text only, after prefix reuse
     uint32_t cpu_prefill_horizon = 0;
     uint32_t cpu_prefill_requested_tokens = 0;
+    // Passes beside the experts' RAM cache: what sizes them, the position up to which the open prompt's caller submits
+    // rows (its next boundary, as the end of a prefix it saves), and the newest pass of those rows.
+    llama_prefill_cache_share cpu_prefill_share;
+    uint32_t cpu_prefill_rows_end = 0;
+    uint32_t cpu_prefill_rows_ubatch = 0;
+    void begin_prefill_cache_share();
+    bool pass_beside_cache(uint32_t rows, uint32_t & ubatch);
+    double price_prompt_graph(uint32_t tokens);
     // Graph reserves cover the positions in use instead of the whole n_ctx
     // (LLAMA_RESERVE_HORIZON=0 restores full-context reserves).
     bool reserve_horizon_enabled = false;

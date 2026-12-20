@@ -545,10 +545,64 @@ static void resident_prefill_ubatch_and_homes_protection() {
     }
 }
 
+// The passes of a prompt whose graphs take from the experts' RAM cache.
+static void prompt_passes_beside_ram_cache() {
+    constexpr uint64_t GiB = 1ULL << 30;
+    constexpr uint32_t rows = 131072;
+    // 256 KiB a token, 2 GiB for the least a pass may have; a drive that reads the graph bytes of 18 tokens while a pass
+    // computes one: half of that, less the one its own graph displaces, leaves 8 for the experts
+    constexpr double token_bytes = 256 << 10, token_us = 1000, fast = 18 * token_bytes / token_us;
+    const auto pass = [&](uint64_t cache, uint64_t read, double drive, double us, uint32_t granularity) {
+        return llama_prefill_pass_beside_cache({ cache, read, drive, token_bytes, us }, rows, 0, granularity);
+    };
+    require(pass(40 * GiB, 0, fast, token_us, 1) == rows / 4,
+            "a pass's graph must keep to a quarter of the cache, the passes equal"); // 40960 tokens' graph, less a twentieth
+    require(pass(88 * GiB, 0, fast, token_us, 1) == rows, "half as many tokens more than a pass may have must go in one");
+    require(pass(8 * GiB, 120 * GiB, fast, token_us, 1) == 43712, // 61440 tokens, less a twentieth, in equal passes
+            "a pass must last twice as long as the drive takes for its reads");
+    require(pass(4 * GiB, 8 * GiB, fast, token_us, 1) == 7744, "beside a small cache a pass must keep the least length's tokens");
+    require(pass(4 * GiB, 8 * GiB, fast, token_us, 96) % 96 == 0, "passes must keep to the model's granularity");
+    require(pass(8 * GiB, 120 * GiB, fast / 4, token_us, 1) == rows && pass(8 * GiB, 120 * GiB, fast / 10, token_us, 1) == rows,
+            "a drive too slow for shorter passes must leave the prompt whole");
+    require(pass(8 * GiB, 120 * GiB, 0, token_us, 1) == rows, "a drive nobody has measured must leave the prompt whole");
+    require(pass(8 * GiB, 120 * GiB, fast, 0, 1) ==
+                pass(8 * GiB, 120 * GiB, fast, token_bytes / LLAMA_PREFILL_GRAPH_BYTES_PER_US, 1),
+            "before a long pass its time must come from its graph");
+    require(pass(0, 60 * GiB, fast, token_us, 1) == rows, "without a RAM cache there is nothing to leave");
+    require(llama_prefill_pass_beside_cache({ 40 * GiB, 0, fast, 0, token_us }, rows, 0, 1) == rows,
+            "a graph nobody has priced must leave the prompt whole");
+    const auto next = [&](uint32_t left, uint32_t previous) { // passes of at most 40960 tokens
+        return llama_prefill_pass_beside_cache({ 40 * GiB, 0, fast, token_bytes, token_us }, left, previous, 1);
+    };
+    require(next(98304, 32768) == 32768 && next(50000, 32768) == 32768 && next(20000, 32768) == 20000,
+            "equal passes must go on to the end, though the rest would go in one by itself");
+    require(next(50000, 45000) == 45000 && next(30000, 45000) == 30000,
+            "passes that became a little too long must stay, or the rest would go in much shorter ones");
+    require(next(100000, 65536) == 33344 && next(50000, 65536) == 50000, "much too long ones must give way to shorter equal ones");
+
+    // First long prompts on an M3 Ultra as its log gave them, and the passes that read each within a tenth of its fastest.
+    const struct { const char * what; uint32_t tokens; double graph_kib, cache_mib, read_mib, drive_gbps; uint32_t least, most; }
+    measured[] = {
+        { "Qwen3.8 Flash Next, 48 GiB", 104173, 317.9, 43028.2,  19371.8,  9.8,  8192, 65536 },
+        { "Qwen3.8 Flash Next, 24 GiB",  64735, 317.9, 18358.6,  44041.4, 10.6,  8192, 16384 },
+        { "Qwen4 35B-A3B, 28 GiB",      104171, 287.5, 20714.6,   8661.4,  6.7,  8192, 32768 },
+        { "Qwen4 35B-A3B, 12 GiB",      104171, 254.3,  7546.6,  25093.4,  6.9,  8192, 65536 },
+        { "DeepSeek V4.1 Flash, 64 GiB", 65161, 723.0, 63679.7, 211720.3, 12.8,  8192, 32768 },
+        { "DeepSeek V4.1 Flash, 32 GiB", 65161, 723.0, 30915.3, 244484.7, 11.9, 14336, 18432 },
+    };
+    for (const auto & m : measured) {
+        const auto bytes = [](double mib) { return uint64_t(mib * 1048576.0); };
+        const uint32_t ubatch = llama_prefill_pass_beside_cache({ bytes(m.cache_mib), bytes(m.read_mib), m.drive_gbps * 1e3,
+            m.graph_kib * 1024.0, 0 }, m.tokens, 0, 1);
+        require(ubatch >= m.least && ubatch <= m.most, m.what);
+    }
+}
+
 int main() {
     cells_partial_insert_oom();
     refit_search_holds_selected();
     resident_prefill_ubatch_and_homes_protection();
+    prompt_passes_beside_ram_cache();
     llama_model model(llama_model_default_params());
     model.hparams = {};
     model.arch = LLM_ARCH_LLAMA;

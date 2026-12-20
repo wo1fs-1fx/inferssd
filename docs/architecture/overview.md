@@ -45,7 +45,7 @@ Thread 0 launches a decode layer's work on the CUDA cache tier itself. The tier'
 
 ## Batching
 
-Prompt batching lets tokens share weight access. The launch strategy sets the native batch and micro-batch capacities. Each launch's settings stay fixed while it runs; the engine itself sizes its caches to the machine as it goes. A run's native events record placement and prefill; see [native observations](native-observations.md). The settings used in the recorded Mac benchmark runs are listed in [benchmark methodology](../benchmarks/methodology.md#engine-configurations).
+Prompt batching lets tokens share weight access. The launch strategy sets the native batch and micro-batch capacities. The engine reads a prompt in one pass, or in the largest whose graph fits. On a Mac the graph takes its bytes from the memory the experts' RAM cache lives in, so a long prompt goes in equal passes, each short enough to leave the cache room and long enough for the drive to keep up (`llama_prefill_pass_beside_cache`). Each launch's settings stay fixed while it runs; the engine itself sizes its caches to the machine as it goes. A run's native events record placement and prefill; see [native observations](native-observations.md). The settings used in the recorded Mac benchmark runs are listed in [benchmark methodology](../benchmarks/methodology.md#engine-configurations).
 
 ## Modules
 

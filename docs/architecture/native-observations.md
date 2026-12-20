@@ -32,8 +32,9 @@ expert its rows select once, and `rows` gives their number. Wall-time counters a
 this contract does not enable per-thread profiling or logits tracing. The
 reader treats a token position at or below the previous one in the same epoch
 as the start of a new run, so successive requests that reuse positions stay
-apart. Prefill fallback retains the historical
-unreported configured-max value of zero; selected_ubatch records the real size.
+apart. A prefill fallback, and a pass shortened for the experts' RAM cache, retain
+the historical unreported configured-max value of zero; selected_ubatch records
+the real size.
 
 The consumer validates the envelope, required fields and successful layers,
 rejects missing contracts or truncated files, and waits on incomplete final

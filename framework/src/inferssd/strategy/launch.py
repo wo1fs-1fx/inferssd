@@ -38,8 +38,8 @@ class Planned:
     threads: Threads
     server_args: tuple[str, ...]
     receipt: dict[str, object]
-    # A derived strategy prefills each prompt in one pass (-b and -ub as large as the context);
-    # a skipped one leaves the launch's sizes.
+    # A derived strategy lets the engine prefill a prompt in one pass (-b and -ub as large as the
+    # context); a skipped one leaves the launch's sizes.
     one_pass: bool = False
     # the draft model or MTP head the server drafts with: a file path, "" for an embedded NextN
     # block in the model's own shards, or None without one

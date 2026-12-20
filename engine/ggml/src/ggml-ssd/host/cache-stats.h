@@ -75,4 +75,5 @@ struct ssd_cpu_sink_cache_stats {
     uint64_t prefill_misses;
     uint64_t prefill_hit_bytes;
     uint64_t prefill_leases;          // successfully acquired read-only leases
+    double drive_bytes_per_us;        // the drive's rate: the newest reads', else the machine profile's (0: not known)
 };

@@ -748,6 +748,9 @@ struct llama_model::impl {
     std::unique_ptr<llama_expert_homes> expert_homes;
     std::vector<llama_ple_region> ple_regions;
     std::unique_ptr<std::atomic<uint64_t>[]> ple_warmed;
+
+    struct file_range { size_t mapping, first, last; };
+    std::vector<file_range> engram_ranges; // the Engram tables read by row from the model's file mappings
 };
 
 llama_model::llama_model(const llama_model_params & params) : params(params), pimpl(std::make_unique<impl>()) {
@@ -13491,6 +13494,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                 ++advised_tensors;
             }
             advised_bytes += bytes;
+            pimpl->engram_ranges.push_back({ weight->idx, weight->offs, weight->offs + nbytes });
         }
 
         LLAMA_LOG_INFO("%s: engram MADV_RANDOM tensors=%zu tensor_bytes=%.2f GiB advised_bytes=%.2f GiB skipped_non_mmap=%zu failures=%zu\n",
@@ -13697,6 +13701,15 @@ bool llama_model::file_mapped(const ggml_tensor * t) const {
 void llama_model::drop_expert_mmap_pages_after_prompt() const {
     if (!pimpl->expert_mmap_ranges.empty()) { ssd::drop_expert_pages(pimpl->mappings, pimpl->expert_mmap_ranges); }
 }
+
+void llama_model::drop_engram_pages_after_pass() const {
+#if defined(__APPLE__)
+    for (const auto & range : pimpl->engram_ranges) {
+        (void) pimpl->mappings[range.mapping]->dontneed_fragment(range.first, range.last);
+    }
+#endif
+}
+
 std::string llama_model::type_name() const {
     return llm_type_name(type);
 }

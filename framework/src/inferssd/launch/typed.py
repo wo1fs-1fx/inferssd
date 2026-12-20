@@ -262,8 +262,8 @@ class LaunchSpec:
     settings_file: Optional[str] = None
     overrides: tuple[tuple[str, str], ...] = ()
     binary: Optional[str] = None
-    # Unset sizes take CONTEXT and BATCH; with the strategy, one pass per
-    # prompt: -b and -ub as large as the context.
+    # Unset sizes take CONTEXT and BATCH; with the strategy, -b and -ub are as
+    # large as the context, for prompts in one pass.
     context: Optional[int] = None
     batch: Optional[int] = None
     ubatch: Optional[int] = None

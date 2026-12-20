@@ -3,7 +3,8 @@
 ``derive`` is a pure function of the machine characteristics, the model's
 facts, the runtime facts and the platform. It chooses thread counts and
 CPU placement, placement cost priors, and the host memory budget and margin; a
-launch with a strategy prefills each prompt in one pass.
+launch with a strategy prefills each prompt in one pass, or in the passes the
+engine splits it into.
 The pass shape changes the computation, for speed; everything else keeps it
 bit-exact. Every prompt pass takes the engine's own route, the SSD sink, and the
 VRAM budget's behaviour stays as the engine has it.
@@ -917,13 +918,14 @@ def derive(
                 "RAM cache do not hold"
             )
     # A prompt in one pass, on every platform: a pass reads every expert it routes to once, whatever
-    # computes it. The engine reserves each prompt's own graph, a smaller one where that does not
-    # fit, and the expert caches give back what it needs. A model without routed experts reads
-    # none of its weights a pass, and keeps the launch's batch sizes.
+    # computes it. The engine reserves each prompt's own graph, and the expert caches give back what
+    # it needs; it splits a prompt whose graph does not fit or, on a Mac, would take too much of the
+    # experts' RAM cache. A model without routed experts reads none of its weights a pass, and keeps
+    # the launch's batch sizes.
     if experts is not None:
         notes.append(
-            "prefill: one pass a prompt, -b and -ub as large as the context; a pass reads every "
-            "expert it routes to once"
+            "prefill: one pass a prompt, -b and -ub as large as the context, unless the engine "
+            "splits it; a pass reads every expert it routes to once"
         )
     else:
         notes.append(

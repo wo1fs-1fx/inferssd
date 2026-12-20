@@ -47,6 +47,11 @@
 #include <utility>
 #include <vector>
 
+#if defined(__APPLE__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 // normalized mean squared error = mse(a, b) / mse(a, 0)
 static double nmse(const std::vector<float> & a, const std::vector<float> & b) {
     GGML_ASSERT(a.size() == b.size());
@@ -3631,6 +3636,18 @@ static void set_engram_layouts_data(struct ggml_tensor * tensor, void * userdata
     set_tensor_data_named(tensor, source, ud.seed);
 }
 
+#if defined(__APPLE__)
+// The whole pages of a mapped table that are in the file cache.
+static size_t resident_pages(const ggml_tensor * table) {
+    const uintptr_t page = uintptr_t(getpagesize()), begin = uintptr_t(table->data);
+    const uintptr_t first = (begin + page - 1) / page * page, last = (begin + ggml_nbytes(table)) / page * page;
+    GGML_ASSERT(first < last);
+    std::vector<char> in_core((last - first) / page);
+    GGML_ASSERT(mincore((caddr_t) first, last - first, in_core.data()) == 0);
+    return size_t(std::count_if(in_core.begin(), in_core.end(), [](char c) { return (c & MINCORE_INCORE) != 0; }));
+}
+#endif
+
 // The model's files as llama_model_load_from_splits takes them (the model, then its --shard/--ple files), with the
 // extra-shard rules of upstream llama.cpp 9581154a: a PLE-only file (one tensor, per_layer_token_embd.weight) replaces
 // the model's table or stands for a numbered shard holding only the table, which is then skipped, present or missing,
@@ -3729,6 +3746,19 @@ static void test_engram_files(const llama_model * model, const gguf_context * kv
         if (!loaded_ctx || get_logits(loaded.get(), loaded_ctx.get(), tokens) != logits) {
             throw std::runtime_error(std::string(label) + ": logits changed in mode " + std::to_string(mode));
         }
+#if defined(__APPLE__)
+        if (mode == 0) {
+            // the rows' file pages go once given back, and the next pass reads the same rows again
+            const size_t read = resident_pages(loaded->per_layer_tok_embd);
+            loaded->drop_engram_pages_after_pass();
+            const size_t left = resident_pages(loaded->per_layer_tok_embd);
+            llama_memory_clear(llama_get_memory(loaded_ctx.get()), true);
+            if (read == 0 || left != 0 || get_logits(loaded.get(), loaded_ctx.get(), tokens) != logits) {
+                throw std::runtime_error(std::string(label) + ": " + std::to_string(left) + " of the table's " +
+                                         std::to_string(read) + " pages kept, or logits changed without them");
+            }
+        }
+#endif
         ++accepted;
     };
 

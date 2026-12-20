@@ -28,7 +28,9 @@ layout, as upstream llama.cpp runs its `ple.*` models (revision 9581154a):
 
 With mmap, the default, every Engram table stays an ordinary CPU mapping of its
 file, whose rows are read as tokens use them, with random-access advice, in
-every layout.
+every layout. On macOS a long prompt takes its rows out of the file cache again
+after each pass: the kernel would compress the experts' RAM cache before it took
+all of those pages.
 
 ## A table kept apart from the model
 
@@ -88,7 +90,8 @@ and down mix IQ1_M, IQ2_XXS and IQ2_XS in eight formats.
   `-1` tokens, where the `ple.*` pad is a different vocabulary token with the
   same compressed ID; reads one Engram in all three layouts into the same
   parameters and rows; and loads the model from files laid out the ways above,
-  each load giving the same logits, and refuses the inputs upstream refuses.
+  each load giving the same logits (on macOS also once its rows have left the file
+  cache), and refuses the inputs upstream refuses.
 - `test-ple-args` covers the options and `LLAMA_ARG_SHARD`, and
   `ssd_model_facts` the facts of a split model whose table is given apart from it.
 - `dsv41_mixed_iq_cpu_sink_decode` checks the CPU expert sink on mixed IQ2_XXS,

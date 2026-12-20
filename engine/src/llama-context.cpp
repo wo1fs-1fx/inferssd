@@ -38,6 +38,7 @@
 #include <filesystem>
 #include <limits>
 #include <mutex>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -299,7 +300,8 @@ llama_context::llama_context(
     // to the recurrent backend and to the next prompt.
     reserve_horizon_enabled = true;
     // A prompt in one pass, the SSD experts' (each pass reads the experts it routes to once), its ubatch as large as
-    // the context: each prompt reserves its own graph, a smaller ubatch where that does not fit (prefill_refit).
+    // the context: each prompt reserves its own graph, a smaller ubatch where that does not fit (prefill_refit) or would
+    // take too much of the experts' RAM cache (pass_beside_cache).
     cpu_prefill_actual_shape_enabled = cpu_sink_enabled;
     if (cpu_prefill_actual_shape_enabled) {
         cpu_prefill_configured_ubatch = cparams.n_ubatch;
@@ -3283,6 +3285,63 @@ bool llama_context::fit_prefill_pass(uint32_t rows) {
     return true;
 }
 
+// The RAM cache as a prompt finds it, before the prompt's cells and graphs take room from it.
+void llama_context::begin_prefill_cache_share() {
+    cpu_prefill_rows_end = 0;
+    cpu_prefill_share.cache_bytes = 0;
+    // Metal only: nobody has measured the passes of a Vulkan integrated GPU, whose graphs take from the cache as well.
+    const bool metal = std::any_of(backend_ptrs.begin(), backend_ptrs.end(), [](ggml_backend_t backend) {
+        const auto dev = ggml_backend_get_device(backend);
+        return dev && std::strncmp(ggml_backend_dev_name(dev), "MTL", 3) == 0 && ssd::gpu::shares_host_memory(dev);
+    });
+    if (!metal) { return; }
+    const llama_expert_homes * homes = model.expert_homes();
+    const int n_trunk = int(model.hparams.n_layer); // a prompt's passes route nothing to the draft layers past it
+    const uint64_t cached = cpu_sink_runtime->cache_committed_bytes();
+    const uint64_t routed = cpu_sink_runtime->expert_bytes([&](int il) {
+        return il < n_trunk && !(homes && homes->is_held(il));
+    });
+    cpu_prefill_share.cache_bytes        = cached;
+    cpu_prefill_share.read_bytes         = routed > cached ? routed - cached : 0;
+    cpu_prefill_share.drive_bytes_per_us = cpu_sink_runtime->drive_bytes_per_us();
+}
+
+// The next pass of the `rows` tokens a prompt's caller submits up to its next boundary: at most `ubatch` of them, fewer
+// beside the experts' RAM cache. False when the telemetry failed.
+bool llama_context::pass_beside_cache(uint32_t rows, uint32_t & ubatch) {
+    llama_prefill_cache_share & share = cpu_prefill_share;
+    const uint32_t rows_end = *prefill_batch_prefix + rows;
+    const uint32_t previous = rows_end == cpu_prefill_rows_end ? cpu_prefill_rows_ubatch : 0;
+    cpu_prefill_rows_end = rows_end;
+    if (!share.cache_bytes || !(share.drive_bytes_per_us > 0)) { return true; }
+    if (!(share.graph_token_bytes > 0) && rows > LLAMA_PREFILL_CACHE_FLOOR && fit_prefill_pass(LLAMA_PREFILL_CACHE_FLOOR)) {
+        share.graph_token_bytes = price_prompt_graph(LLAMA_PREFILL_CACHE_FLOOR) / LLAMA_PREFILL_CACHE_FLOOR;
+    }
+    const uint32_t pass = llama_prefill_pass_beside_cache(share, rows, previous, cpu_prefill_graph_granularity);
+    const bool sized = pass < ubatch && pass != previous;
+    cpu_prefill_rows_ubatch = ubatch = std::min(ubatch, pass);
+    if (!sized) { return true; }
+    LLAMA_LOG_INFO("[ssd_cpu_prefill_graph] event=cache_share tokens=%u selected_ubatch=%u graph_kib_per_token=%.1f "
+        "token_us=%.0f cache_mib=%.1f read_mib=%.1f drive_gbps=%.1f\n", rows, ubatch, share.graph_token_bytes / 1024.0,
+        share.token_us, share.cache_bytes / 1048576.0, share.read_bytes / 1048576.0, share.drive_bytes_per_us / 1e3);
+    return !ssd_runtime || bool(ssd_runtime->diagnostics.prefill_graph(cpu_prefill_requested_tokens, 0, ubatch));
+}
+
+// The memory the graph of a prompt pass of this many tokens would take, from a stand-in; 0 when an op has no place.
+double llama_context::price_prompt_graph(uint32_t tokens) {
+    double bytes = 0;
+    cparams.n_ubatch = tokens;
+    drop_scheduler(/*keep_kv_stage=*/true);
+    make_scheduler(graph_max_nodes(tokens));
+    if (const auto mctx = memory_init_reserve()) {
+        place_stand_in_graph(tokens, cparams.n_seq_max, mctx.get(), [&](ggml_cgraph *, const std::vector<size_t> & sizes) {
+            bytes = std::accumulate(sizes.begin(), sizes.end(), 0.0);
+        });
+    }
+    drop_scheduler(/*keep_kv_stage=*/true);
+    return bytes;
+}
+
 bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_tokens, uint32_t prefill_tokens,
         uint32_t * batch_limit) {
     const int64_t transition_start_us = ggml_time_us();
@@ -3344,6 +3403,7 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
         sync_cpu_sink_layer_priority();
         cpu_sink_runtime->begin_request();
         cpu_sink_cache_batch_decode = false;
+        if (!cpu_prefill_actual_shape_active) { begin_prefill_cache_share(); }
     }
     // The prompt's cells come before its graph is reserved, while the expert caches can give room for both (a discrete
     // GPU's tier gives blocks back only until that reserve completes); the cells past them, which hold nothing (the
@@ -3382,7 +3442,9 @@ bool llama_context::moe_prefill_phase_workspace(bool active, uint32_t requested_
         if (fit_pass) {
             // Keep the request's selected ceiling for the next batch. This graph and its
             // KV only cover the rows the caller can submit before its next boundary.
-            cparams.n_ubatch = std::min(cpu_prefill_selected_ubatch, *batch_limit);
+            uint32_t ubatch = std::min(cpu_prefill_selected_ubatch, *batch_limit);
+            if (!pass_beside_cache(*batch_limit, ubatch)) { return false; }
+            cparams.n_ubatch = ubatch;
             if (!fit_prefill_pass(cparams.n_ubatch)) {
                 if (!prefill_refit()) { return false; }
                 *batch_limit = cparams.n_ubatch;
@@ -4777,6 +4839,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         cpu_sink_runtime->begin(registry, cache_decode ? static_cast<uint64_t>(ubatch.pos[0]) : 0,
             cache_decode, cache_decode ? ubatch.seq_id[0][0] : 0);
     }
+    // The passes of a long prompt time the next one's; a shorter one's time goes mostly to what each expert costs whatever
+    // its tokens.
+    const bool long_pass = prompt_pass && ubatch.n_tokens >= LLAMA_PREFILL_CACHE_FLOOR / 2 && !res->cpu_sink_nodes.empty();
+    const int64_t pass_start_us = long_pass ? ggml_time_us() : 0;
+    const double waited_us = long_pass ? cpu_sink_runtime->wait_us() : 0;
     // a decode ubatch of several rows runs on the decode pool, the threads the sink's decode is sized for
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1 && !cpu_sink_decode_active, mctx);
     if (status != GGML_STATUS_SUCCESS) {
@@ -4788,6 +4855,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         ret = status;
         discard_failed_graph();
         return nullptr;
+    }
+    if (long_pass) {
+        const double compute_us = double(ggml_time_us() - pass_start_us) - (cpu_sink_runtime->wait_us() - waited_us);
+        cpu_prefill_share.token_us = std::max(0.0, compute_us) / ubatch.n_tokens;
+        model.drop_engram_pages_after_pass();
     }
 
     ret = GGML_STATUS_SUCCESS;
@@ -6433,10 +6505,10 @@ void llama_context::record_decode_gpu_nodes(ggml_cgraph * graph) {
     decode_gpu_nodes_valid = true;
 }
 
-void llama_context::refresh_decode_gpu_nodes(uint32_t n_seqs, const llama_memory_context_i * mctx) {
-    if (!cpu_sink_runtime || decode_gpu_nodes_valid || mtp_draft || !sched || n_seqs == 0) {
-        return;
-    }
+// A stand-in graph for n_tokens tokens of each sequence, placed and sized by backend as a reserve would, not allocated:
+// `placed` takes it with those sizes. Not called when an op has no place.
+void llama_context::place_stand_in_graph(uint32_t n_tokens, uint32_t n_seqs, const llama_memory_context_i * mctx,
+        const std::function<void(ggml_cgraph *, const std::vector<size_t> &)> & placed) {
     struct restore_outputs {
         uint32_t & target;
         const uint32_t previous;
@@ -6446,31 +6518,40 @@ void llama_context::refresh_decode_gpu_nodes(uint32_t n_seqs, const llama_memory
 
     ggml_backend_sched_ssd_set_dense_decode(
         sched.get(),
-        !dense_gpu_phase_gate_enabled || !dense_gpu_prefill_phase_active);
+        !dense_gpu_phase_gate_enabled || (!dense_gpu_prefill_phase_active && n_tokens == 1));
     ggml_backend_sched_reset(sched.get());
 
     llama_batch_allocr balloc(model.hparams.n_pos_per_embd());
-    llama_ubatch ubatch_tg = balloc.ubatch_reserve(1, n_seqs);
+    llama_ubatch ubatch = balloc.ubatch_reserve(n_tokens, n_seqs);
     std::vector<llama_seq_id> seq_ids(n_seqs);
     for (uint32_t i = 0; i < n_seqs; ++i) {
         seq_ids[i] = i;
-        ubatch_tg.n_seq_id[i] = 1;
-        ubatch_tg.seq_id[i] = &seq_ids[i];
-        ubatch_tg.output[i] = true;
+        ubatch.n_seq_id[i] = 1;
+        ubatch.seq_id[i] = &seq_ids[i];
+        ubatch.output[i] = true;
     }
 
     auto * res = gf_res_reserve.get();
-    const auto gparams = graph_params(res, ubatch_tg, mctx, LLM_GRAPH_TYPE_DEFAULT);
+    const auto gparams = graph_params(res, ubatch, mctx, LLM_GRAPH_TYPE_DEFAULT);
     res->reset();
-    ggml_cgraph * gf_tg = model.build_graph(gparams);
-    if (gf_tg) {
+    ggml_cgraph * graph = model.build_graph(gparams);
+    if (graph) {
         std::vector<size_t> required(backend_ptrs.size(), 0);
-        if (ggml_backend_sched_prepare_graph(sched.get(), gf_tg, required.data())) {
-            record_decode_gpu_nodes(gf_tg);
+        if (ggml_backend_sched_prepare_graph(sched.get(), graph, required.data())) {
+            placed(graph, required);
         }
         ggml_backend_sched_reset(sched.get());
     }
     res->reset();
+}
+
+void llama_context::refresh_decode_gpu_nodes(uint32_t n_seqs, const llama_memory_context_i * mctx) {
+    if (!cpu_sink_runtime || decode_gpu_nodes_valid || mtp_draft || !sched || n_seqs == 0) {
+        return;
+    }
+    place_stand_in_graph(1, n_seqs, mctx, [&](ggml_cgraph * graph, const std::vector<size_t> &) {
+        record_decode_gpu_nodes(graph);
+    });
 }
 
 bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, const std::function<void()> & admitted,
@@ -6527,6 +6608,9 @@ bool llama_context::reserve_compute_graph(ggml_cgraph * graph, bool prefill, con
             ggml_backend_sched_reset(sched.get());
             return false;
         }
+    }
+    if (prefill && pass_tokens >= LLAMA_PREFILL_CACHE_FLOOR / 2) {
+        cpu_prefill_share.graph_token_bytes = std::accumulate(required.begin(), required.end(), 0.0) / pass_tokens;
     }
     // A prompt pass's executors take memory of their own besides the graph's (the CUDA tier's batched engine: input and
     // accumulator rows for each token). It is held now, with the tier still able to give blocks back, so the ubatch is
@@ -7220,6 +7304,26 @@ uint32_t llama_prefill_target_ubatch(
         bound = std::min<uint64_t>(bound, cap);
     }
     return std::max<uint32_t>(1u, uint32_t(std::min<uint64_t>(bound, rounded)));
+}
+
+uint32_t llama_prefill_pass_beside_cache(const llama_prefill_cache_share & share, uint32_t rows, uint32_t previous,
+        uint32_t granularity) {
+    double most = std::numeric_limits<double>::infinity();
+    if (share.cache_bytes && share.graph_token_bytes > 0) {
+        const double token_us = share.token_us > 0 ? share.token_us :
+            share.graph_token_bytes / LLAMA_PREFILL_GRAPH_BYTES_PER_US;
+        // A pass of n tokens reads read_bytes and the n * graph_token_bytes its graph took of the cache, in half of what the
+        // drive can read while it computes. On a drive too slow for that at any length the longest pass reads least.
+        const double spare = share.drive_bytes_per_us * token_us / 2 - share.graph_token_bytes;
+        if (spare > 0) {
+            most = std::max({ double(share.cache_bytes) / LLAMA_PREFILL_CACHE_SHARE / share.graph_token_bytes,
+                share.read_bytes / spare, double(LLAMA_PREFILL_CACHE_FLOOR) });
+        }
+    }
+    const double slack = most + most / 2;
+    if (rows <= slack || (previous && previous <= slack)) { return previous ? std::min(rows, previous) : rows; }
+    const uint32_t pass = llama_prefill_estimate_ubatch(rows, rows, granularity, uint64_t(most), rows, 128);
+    return pass ? pass : rows;
 }
 
 bool llama_prefill_refit_protects_homes(
